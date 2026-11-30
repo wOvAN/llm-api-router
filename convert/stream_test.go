@@ -136,7 +136,7 @@ func TestChatToMessagesStreamToolCallsAndThinking(t *testing.T) {
 func TestChatToMessagesStreamKeepsARefusalReason(t *testing.T) {
 	out := emit(NewChatToMessages(),
 		`{"choices":[{"index":0,"delta":{"content":"no"}}]}`,
-		`{"choices":[{"index":0,"delta":{},"finish_reason":"refusal"}],` +
+		`{"choices":[{"index":0,"delta":{},"finish_reason":"refusal"}],`+
 			`"usage":{"prompt_tokens":3,"completion_tokens":1}}`)
 	if !strings.Contains(out, `"stop_reason":"refusal"`) {
 		t.Fatalf("a refused answer must not close as end_turn:\n%s", out)
