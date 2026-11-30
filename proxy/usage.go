@@ -23,7 +23,15 @@ var (
 	llamaTimingsPaths = []string{"timings", "response.timings", "data.timings"}
 	vllmMetricsPaths  = []string{"metrics", "response.metrics", "data.metrics"}
 	tensorFoldPaths   = []string{"tensorfold", "response.tensorfold", "data.tensorfold"}
+	// TensorFold's native server moves its speculative-decoding counters out of its
+	// own block into a top-level `speculative` object beside it.
+	speculativePaths = []string{"speculative", "response.speculative", "data.speculative"}
 )
+
+// minMeasuredITLMs is the smallest per-token interval that is a measurement and
+// not a clock tick: vLLM derives mean_itl_ms from two timestamps, so 1µs/token is
+// the floor of what it can report at all. See the vLLM block in buildMetricsFromData.
+const minMeasuredITLMs = 0.001
 
 // extractUsageFromResponse parses token usage and timings from the response body.
 func extractUsageFromResponse(body []byte, contentEncoding string, isStream bool) ProxyMetrics {
@@ -78,6 +86,7 @@ func extractUsageFromStream(body []byte) ProxyMetrics {
 		timings     map[string]any
 		vllmMetrics map[string]any
 		tensorfold  map[string]any
+		speculative map[string]any
 		audioTiming map[string]any
 		hasAny      bool
 	)
@@ -147,6 +156,12 @@ func extractUsageFromStream(body []byte) ProxyMetrics {
 				hasAny = true
 			}
 		}
+		for _, path := range speculativePaths {
+			if sp := getField(obj, path); sp != nil {
+				speculative = sp
+				hasAny = true
+			}
+		}
 		return false
 	})
 
@@ -157,10 +172,11 @@ func extractUsageFromStream(body []byte) ProxyMetrics {
 	// SGLang never emits meta_info in stream chunks (return_meta_info requires
 	// stream=false), so the stream path has no SGLang timing source.
 	return buildMetricsFromData(uc, 0, nativeTimings{
-		llama:      timings,
-		vllm:       vllmMetrics,
-		tensorfold: tensorfold,
-		audio:      audioTiming,
+		llama:       timings,
+		vllm:        vllmMetrics,
+		tensorfold:  tensorfold,
+		speculative: speculative,
+		audio:       audioTiming,
 	})
 }
 
@@ -188,13 +204,15 @@ func extractUsageFromJSON(body []byte) ProxyMetrics {
 	// audio.cpp answers audio requests with a `timing` object and no usage at all.
 	audioTiming, _ := obj["timing"].(map[string]any)
 	tensorfold, _ := obj["tensorfold"].(map[string]any)
+	speculative, _ := obj["speculative"].(map[string]any)
 
 	native := nativeTimings{
-		llama:      timings,
-		vllm:       vllmMetrics,
-		sglang:     sglangMeta,
-		tensorfold: tensorfold,
-		audio:      audioTiming,
+		llama:       timings,
+		vllm:        vllmMetrics,
+		sglang:      sglangMeta,
+		tensorfold:  tensorfold,
+		speculative: speculative,
+		audio:       audioTiming,
 	}
 	if usage == nil && native.empty() {
 		return ProxyMetrics{CachedTokens: -1}
@@ -293,14 +311,16 @@ func extractUsageTokens(usage map[string]any) usageCounts {
 		nestedInt(usage, "output_tokens_details", "reasoning_tokens"),
 		intToFloat64(usage["reasoning_tokens"]))
 
-	// TabbyAPI and oMLX report the backend's own throughput inside usage, using
-	// different suffixes for the same two numbers.
+	// TabbyAPI, oMLX and FastFlowLM report the backend's own throughput inside
+	// usage, each with its own suffix for the same two numbers.
 	uc.promptPerSec = firstPositiveF(0,
 		floatToFloat64(usage["prompt_tokens_per_sec"]),
-		floatToFloat64(usage["prompt_tokens_per_second"]))
+		floatToFloat64(usage["prompt_tokens_per_second"]),
+		floatToFloat64(usage["prefill_speed_tps"]))
 	uc.tokensPerSec = firstPositiveF(0,
 		floatToFloat64(usage["completion_tokens_per_sec"]),
-		floatToFloat64(usage["generation_tokens_per_second"]))
+		floatToFloat64(usage["generation_tokens_per_second"]),
+		floatToFloat64(usage["decoding_speed_tps"]))
 
 	return uc
 }
@@ -334,15 +354,17 @@ func firstPositiveF(fallback float64, vals ...float64) float64 {
 // response. Each engine spells its own container, and a backend emits at most
 // one of them, so the order in buildMetricsFromData is a tiebreak, not a sum.
 type nativeTimings struct {
-	llama      map[string]any // llama.cpp `timings` (also radiance, halogen, hipfire, kyojin)
-	vllm       map[string]any // vLLM `metrics` (--enable-per-request-metrics)
-	sglang     map[string]any // SGLang `choices[0].meta_info` (return_meta_info)
-	tensorfold map[string]any // TensorFold `tensorfold`
-	audio      map[string]any // audio.cpp `timing`
+	llama       map[string]any // llama.cpp `timings` (also radiance, halogen, hipfire, kyojin)
+	vllm        map[string]any // vLLM `metrics` (--enable-per-request-metrics)
+	sglang      map[string]any // SGLang `choices[0].meta_info` (return_meta_info)
+	tensorfold  map[string]any // TensorFold `tensorfold`
+	speculative map[string]any // TensorFold `speculative` (native server: its draft counters)
+	audio       map[string]any // audio.cpp `timing`
 }
 
 func (n nativeTimings) empty() bool {
-	return n.llama == nil && n.vllm == nil && n.sglang == nil && n.tensorfold == nil && n.audio == nil
+	return n.llama == nil && n.vllm == nil && n.sglang == nil &&
+		n.tensorfold == nil && n.speculative == nil && n.audio == nil
 }
 
 // buildMetricsFromData composes ProxyMetrics from token counts and optional
@@ -377,7 +399,13 @@ func buildMetricsFromData(uc usageCounts, totalTokens int64, native nativeTiming
 		if ms := floatToFloat64(vllmMetrics["generation_time_ms"]); ms > 0 {
 			pm.PredictedMs = ms
 		}
-		if ms := floatToFloat64(vllmMetrics["mean_itl_ms"]); ms > 0 {
+		// mean_itl_ms is vLLM's per-token decode interval, computed as
+		// decode_time/(n-1) from two request timestamps. On a prefix-cache hit
+		// those land one clock tick apart, and the reciprocal of a tick is a
+		// million tok/s reported as a decode rate. At or below one microsecond per
+		// token the interval is the clock's resolution, not a measurement, so the
+		// server's own stated rate wins.
+		if ms := floatToFloat64(vllmMetrics["mean_itl_ms"]); ms > minMeasuredITLMs {
 			pm.TokensPerSec = 1000 / ms
 		} else if tps := floatToFloat64(vllmMetrics["tokens_per_second"]); tps > 0 {
 			pm.TokensPerSec = tps
@@ -452,6 +480,16 @@ func buildMetricsFromData(uc usageCounts, totalTokens int64, native nativeTiming
 		}
 	}
 
+	// TensorFold's speculative-decoding counters: the native server reports them in
+	// a top-level `speculative` object beside its block, the older one keeps them
+	// inside `tensorfold`. Both halves are required, an acceptance rate is never
+	// derived from half the data (the same rule as kyojin's accepted/rejected).
+	if d, a := intToFloat64(native.speculative["drafted"]), intToFloat64(native.speculative["accepted"]); d > 0 && a > 0 {
+		pm.DraftTokens, pm.DraftTokensAccepted = d, a
+	} else if d, a := intToFloat64(native.tensorfold["drafted"]), intToFloat64(native.tensorfold["accepted"]); d > 0 && a > 0 {
+		pm.DraftTokens, pm.DraftTokensAccepted = d, a
+	}
+
 	if timings != nil {
 		// Native counts from llama.cpp's `timings` take precedence, but only
 		// when present: a partial timings object must not zero out the
@@ -500,6 +538,33 @@ func buildMetricsFromData(uc usageCounts, totalTokens int64, native nativeTiming
 		}
 		if v := floatToFloat64(timings["decode_tok_s"]); v > 0 {
 			pm.TokensPerSec = v
+		}
+		// 1Cat-vLLM (a vLLM fork) reuses llama.cpp's container name with its own
+		// phase vocabulary: durations in seconds, the decode rate, and its own
+		// cached-prompt count. None of the keys above fire for it, so these are
+		// fallbacks guarded on the llama.cpp spelling being absent.
+		if pm.PromptMs <= 0 {
+			if s := floatToFloat64(timings["prefill_s"]); s > 0 {
+				pm.PromptMs = s * 1000
+			}
+		}
+		if pm.PredictedMs <= 0 {
+			if s := floatToFloat64(timings["decode_s"]); s > 0 {
+				pm.PredictedMs = s * 1000
+			}
+		}
+		if pm.QueueMs <= 0 {
+			if s := floatToFloat64(timings["queue_s"]); s > 0 {
+				pm.QueueMs = s * 1000
+			}
+		}
+		if v := floatToFloat64(timings["tokens_per_second"]); v > 0 {
+			pm.TokensPerSec = v
+		}
+		if pm.CachedTokens < 0 {
+			if v, ok := timings["num_cached_tokens"]; ok {
+				pm.CachedTokens = intToFloat64(v)
+			}
 		}
 	}
 

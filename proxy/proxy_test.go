@@ -369,6 +369,53 @@ func TestExtractUsageFromJSON(t *testing.T) {
 		}
 	})
 
+	t.Run("tensorfold draft counters", func(t *testing.T) {
+		// Speculative decoding: the older TensorFold keeps drafted/accepted inside
+		// its own block, the native server moves them to a top-level `speculative`
+		// object beside it. llama-swap reads both, in that precedence.
+		inBlock := []byte(`{"usage":{"prompt_tokens":63,"completion_tokens":64,"total_tokens":127},` +
+			`"tensorfold":{"prefill_s":0.1146,"decode_s":2.0696,"drafted":63,"accepted":36}}`)
+		pm := extractUsageFromJSON(inBlock)
+		if pm.DraftTokens != 63 || pm.DraftTokensAccepted != 36 {
+			t.Errorf("drafts = (%d,%d), want (63,36)", pm.DraftTokens, pm.DraftTokensAccepted)
+		}
+
+		beside := []byte(`{"usage":{"prompt_tokens":160029,"completion_tokens":11811,"total_tokens":171840},` +
+			`"tensorfold":{"prefill_s":4.0,"decode_s":90.0,"rounds":6102},` +
+			`"speculative":{"drafted":9952,"accepted":5713,"acceptance_rate":0.574}}`)
+		pm = extractUsageFromJSON(beside)
+		if pm.DraftTokens != 9952 || pm.DraftTokensAccepted != 5713 {
+			t.Errorf("drafts = (%d,%d), want (9952,5713) from the top-level speculative object",
+				pm.DraftTokens, pm.DraftTokensAccepted)
+		}
+	})
+
+	t.Run("1Cat-vLLM timings", func(t *testing.T) {
+		// A vLLM fork that spells the llama.cpp `timings` container with its own
+		// names: phase durations in seconds, queue in seconds, the decode rate,
+		// and its cached-prompt count.
+		body := []byte(`{"model":"qwen3-4b-1cat","provider":"1cat-vllm",` +
+			`"timings":{"total_s":0.201,"queue_s":0,"prefill_s":0.066,"decode_s":0.036,` +
+			`"tokens_per_second":115.7,"ttft_ms":65.812,"mean_itl_ms":8.381,"num_cached_tokens":42},` +
+			`"usage":{"prompt_tokens":42,"completion_tokens":4,"total_tokens":46}}`)
+		pm := extractUsageFromJSON(body)
+		if pm.PromptMs != 66.0 {
+			t.Errorf("PromptMs = %f, want 66 (prefill_s 0.066s)", pm.PromptMs)
+		}
+		if pm.PredictedMs != 36.0 {
+			t.Errorf("PredictedMs = %f, want 36 (decode_s 0.036s)", pm.PredictedMs)
+		}
+		if pm.TokensPerSec != 115.7 {
+			t.Errorf("TokensPerSec = %f, want 115.7", pm.TokensPerSec)
+		}
+		if pm.CachedTokens != 42 {
+			t.Errorf("CachedTokens = %d, want 42 (num_cached_tokens)", pm.CachedTokens)
+		}
+		if pm.QueueMs != 0 {
+			t.Errorf("QueueMs = %f, want 0 (queue_s 0)", pm.QueueMs)
+		}
+	})
+
 	t.Run("vLLM metrics with null fields", func(t *testing.T) {
 		body := []byte(`{"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7},"metrics":{"time_to_first_token_ms":null,"generation_time_ms":null,"queue_time_ms":null,"mean_itl_ms":null,"tokens_per_second":null}}`)
 		pm := extractUsageFromJSON(body)
@@ -380,6 +427,21 @@ func TestExtractUsageFromJSON(t *testing.T) {
 		}
 		if pm.CachedTokens != -1 {
 			t.Errorf("CachedTokens = %d, want -1", pm.CachedTokens)
+		}
+	})
+
+	t.Run("vLLM cache-hit ITL is not a decode rate", func(t *testing.T) {
+		// vLLM computes mean_itl_ms as decode_time/(n-1), and on a prefix-cache hit
+		// first_token_ts and last_token_ts land one clock tick apart. Divided out,
+		// that is a per-token interval no engine can run at, and the reciprocal
+		// lands in the summary average as a million tok/s. The server's own stated
+		// rate is the answer when the interval is at clock resolution.
+		body := []byte(`{"usage":{"prompt_tokens":900,"completion_tokens":2,"total_tokens":902},` +
+			`"metrics":{"time_to_first_token_ms":0.4,"generation_time_ms":0.001,"queue_time_ms":0.2,` +
+			`"mean_itl_ms":0.001,"tokens_per_second":9.5}}`)
+		pm := extractUsageFromJSON(body)
+		if pm.TokensPerSec != 9.5 {
+			t.Errorf("TokensPerSec = %f, want 9.5 from tokens_per_second, not the reciprocal of a clock tick", pm.TokensPerSec)
 		}
 	})
 
@@ -421,6 +483,18 @@ func TestExtractUsageFromJSON(t *testing.T) {
 		pm := extractUsageFromJSON(body)
 		if pm.PromptPerSec != 63.74 || pm.TokensPerSec != 66.38 {
 			t.Errorf("rates = (%f,%f), want (63.74,66.38)", pm.PromptPerSec, pm.TokensPerSec)
+		}
+	})
+
+	t.Run("FastFlowLM usage rates", func(t *testing.T) {
+		// The same class as TabbyAPI/oMLX: the phase rates ride inside `usage`,
+		// spelled after that engine's own phase names.
+		body := []byte(`{"usage":{"prompt_tokens":14,"completion_tokens":128,"total_tokens":142,` +
+			`"prefill_duration_ttft":0.742698752,"decoding_duration":7.929606,` +
+			`"prefill_speed_tps":18.850173051051524,"decoding_speed_tps":16.14203782634345}}`)
+		pm := extractUsageFromJSON(body)
+		if pm.PromptPerSec != 18.850173051051524 || pm.TokensPerSec != 16.14203782634345 {
+			t.Errorf("rates = (%f,%f), want (18.85,16.14)", pm.PromptPerSec, pm.TokensPerSec)
 		}
 	})
 
@@ -504,6 +578,34 @@ func TestExtractUsageFromStream(t *testing.T) {
 		}
 		if pm.CompletionTokens != 12 {
 			t.Errorf("CompletionTokens = %d, want 12", pm.CompletionTokens)
+		}
+	})
+
+	t.Run("anthropic stream carries llama timings on message_delta", func(t *testing.T) {
+		// llama.cpp added its native `timings` to the Anthropic serializer: the
+		// JSON answer carries it at the root, the stream on the `message_delta`
+		// frame's data (the same frame that carries `usage`). The frame is an
+		// Anthropic event, and our reader keys on the container name, not on the
+		// dialect - this is what keeps that true.
+		body := []byte(
+			"event: message_start\n" +
+				"data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[]}}\n\n" +
+				"event: content_block_delta\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+				"event: message_delta\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}," +
+				"\"timings\":{\"prompt_n\":30,\"predicted_n\":12,\"prompt_ms\":120.0,\"predicted_ms\":400.0," +
+				"\"prompt_per_second\":250.0,\"predicted_per_second\":30.0,\"cache_n\":8}}\n\n",
+		)
+		pm := extractUsageFromStream(body)
+		if pm.PromptTokens != 30 || pm.CompletionTokens != 12 {
+			t.Errorf("tokens = (%d,%d), want (30,12)", pm.PromptTokens, pm.CompletionTokens)
+		}
+		if pm.PromptMs != 120.0 || pm.TokensPerSec != 30.0 {
+			t.Errorf("prefill ms / decode rate = (%f,%f), want (120,30)", pm.PromptMs, pm.TokensPerSec)
+		}
+		if pm.CachedTokens != 8 {
+			t.Errorf("CachedTokens = %d, want 8", pm.CachedTokens)
 		}
 	})
 
