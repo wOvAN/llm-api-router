@@ -22,6 +22,12 @@ func EndpointLabel(path string) string {
 		return "responses"
 	case strings.Contains(path, "/embeddings"):
 		return "embeddings"
+	case strings.Contains(path, "/rerank"):
+		// Its own row, not the last-segment fallback: a reranker answers at
+		// `/v1/rerank` (Jina) and at `/v2/rerank` (Cohere's native path), and the
+		// fallback only reads the second one, so the class of a reranker would
+		// depend on which vendor the operator pointed at.
+		return "rerank"
 	case strings.Contains(path, "/audio/speech"):
 		return "speech"
 	case strings.Contains(path, "/audio/transcriptions"):

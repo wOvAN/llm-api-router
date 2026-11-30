@@ -2671,3 +2671,46 @@ func TestHandleServedAnswerCarriesTheRequestID(t *testing.T) {
 		t.Errorf("X-Router-Request-Id = %q, want client-7", got)
 	}
 }
+
+// A reranker answers outside the chat dialects, at `/v1/rerank` (Jina) and at
+// Cohere's native `/v2/rerank`. The router is a catch-all for a request that
+// names a model, so the pin here is that the request reaches the backend on the
+// path the client used (not a rewritten `/v1/...`), the answer rides back byte
+// for byte, and the traffic is metered as its own class.
+func TestHandleRerankIsRoutedAndLabeled(t *testing.T) {
+	var upstream string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		upstream = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1","results":[{"index":0,"relevance_score":0.91}]}`))
+	}))
+	defer backend.Close()
+
+	r, store, ms, _ := newTestRouter(t)
+	_ = store.AddServer(&domain.Server{ID: "s1", Name: "rerank", URL: backend.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}})
+	_ = store.AddRule(&domain.RoutingRule{IncomingModels: []string{"rerank-1"},
+		TargetModel: "rerank-1", ServerID: "s1", Enabled: true})
+
+	req := httptest.NewRequest(http.MethodPost, "/v2/rerank", strings.NewReader(
+		`{"model":"rerank-1","query":"q","documents":["a","b"]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	if upstream != "/v2/rerank" {
+		t.Errorf("upstream path = %q, want /v2/rerank", upstream)
+	}
+	if !strings.Contains(w.Body.String(), `"relevance_score":0.91`) {
+		t.Fatalf("the answer did not ride back: %s", w.Body.String())
+	}
+	recent := ms.Recent()
+	if len(recent) != 1 {
+		t.Fatalf("metrics: %+v", recent)
+	}
+	if recent[0].APIEndpoint != "rerank" {
+		t.Errorf("class = %q, want rerank", recent[0].APIEndpoint)
+	}
+}

@@ -27,6 +27,12 @@ func TestClassifyClasses(t *testing.T) {
 		"/v1/audio/voices":         "voices",
 		"/tts":                     "tts",
 		"/v1/systemone":            "systemone",
+		// A reranker answers at `/v1/rerank` (Jina) and at `/v2/rerank` (Cohere's
+		// native path). Naming the endpoint is what keeps the class out of the
+		// last-segment fallback: a label that survives only because the path
+		// happens to end in `rerank` is one renamed route away from `unknown`.
+		"/v2/rerank": "rerank",
+		"/rerank":    "rerank",
 	}
 	for path, want := range cases {
 		if got, _ := Classify(path, "application/json", nil); got != want {

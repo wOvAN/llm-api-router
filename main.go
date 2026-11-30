@@ -262,6 +262,12 @@ func main() {
 
 	mux.Handle("/readyz", &ready)
 	mux.Handle("/v1/", apiHandler)
+	// Cohere answers rerank at `/v2/rerank`, and a reranker behind this router is
+	// configured like any other server, so the family has to reach the router too.
+	// The join already handles it: a server URL ending with `/v1` loses that suffix
+	// for a path that does not start with `/v1` (the rule llama.cpp's `/tts` needs),
+	// so `api.cohere.com/v1` + `/v2/rerank` lands on `api.cohere.com/v2/rerank`.
+	mux.Handle("/v2/", apiHandler)
 	// llama.cpp keeps its TTS route (and the STT alias) outside /v1 — route them
 	// like any other endpoint so audio traffic isn't 404'd at the mux.
 	mux.Handle("/tts", apiHandler)

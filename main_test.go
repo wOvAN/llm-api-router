@@ -410,7 +410,8 @@ func TestRoutedEndpointsCarryClientMiddlewares(t *testing.T) {
 		t.Fatalf("read main.go: %v", err)
 	}
 	source := string(src)
-	for _, route := range []string{`mux.Handle("/v1/", apiHandler)`, `mux.Handle("/tts", apiHandler)`, `mux.Handle("/audio/", apiHandler)`} {
+	for _, route := range []string{`mux.Handle("/v1/", apiHandler)`, `mux.Handle("/v2/", apiHandler)`,
+		`mux.Handle("/tts", apiHandler)`, `mux.Handle("/audio/", apiHandler)`} {
 		if !strings.Contains(source, route) {
 			t.Errorf("main.go no longer routes %s through the wrapped handler", route)
 		}
