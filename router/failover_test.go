@@ -341,6 +341,72 @@ func TestHandleBuffered5xxKeepsExplicitRetryBudget(t *testing.T) {
 // every backend down, one request walks the whole list, each with its own retry
 // budget. LiteLLM caps the chain (max_fallbacks, default 5); a router with a
 // 20-server config needs the same bound.
+// The cap is a bound on the backends a request may *contact*, not on the length
+// of the configured chain: with max_fallbacks 1 and the first two members in a
+// cooldown, a list-length cap truncates the chain to those two, tries the last
+// one anyway, and 502s while a healthy third member sits past the cut.
+func TestHandleMaxFallbacksCountsContactedBackends(t *testing.T) {
+	ids := []string{"primary", "fb1", "fb2"}
+	hits := map[string]*atomic.Int32{}
+	urls := map[string]string{}
+	for _, id := range ids {
+		name, counter := id, new(atomic.Int32)
+		hits[name] = counter
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if answerProbe(w, req) {
+				return
+			}
+			counter.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
+		}))
+		t.Cleanup(backend.Close)
+		urls[name] = backend.URL
+	}
+
+	servers := ""
+	for _, id := range ids {
+		if servers != "" {
+			servers += ","
+		}
+		servers += `"` + id + `":{"id":"` + id + `","name":"` + id + `","url":"` + urls[id] +
+			`","api_types":["openai"]}`
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"servers":{` + servers + `},"profiles":[{"id":"default","name":"default","rules":[` +
+		`{"incoming_models":["gpt-4"],"target_model":"gpt-4","server_id":"primary",` +
+		`"fallbacks":[{"server_id":"fb1"},{"server_id":"fb2"}],"enabled":true}` +
+		`]}],"active_profile_id":"default","settings":{"routing":{"max_fallbacks":1}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := config.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	health := config.NewHealthTracker(store, time.Hour, nil)
+	health.MarkUnhealthy("primary")
+	health.MarkUnhealthy("fb1")
+	health.MarkHealthy("fb2")
+
+	r := New(store, metrics.New(100), health, nil, nil, trace.New(100, domain.TraceSettings{}), nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	if got := w.Code; got != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %s)", got, w.Body)
+	}
+	if hits["fb2"].Load() == 0 {
+		t.Fatal("the healthy member past the cut was never contacted")
+	}
+	if hits["primary"].Load() != 0 || hits["fb1"].Load() != 0 {
+		t.Error("a server marked down was contacted")
+	}
+}
+
 func TestHandleMaxFallbacksCapsTheChain(t *testing.T) {
 	ids := []string{"primary", "fb1", "fb2", "fb3"}
 	hits := map[string]*atomic.Int32{}
@@ -551,5 +617,11 @@ func TestHandleTransportFailuresSayDoRetry(t *testing.T) {
 	}
 	if got := res.Header.Get("X-Should-Retry"); got != "true" {
 		t.Errorf("X-Should-Retry = %q, want true", got)
+	}
+	// The bytes of this answer are what a client pastes into a bug report, and the
+	// transport error it quoted names the backend's host and port: an internal
+	// address, handed to whoever sent the request. The log keeps the truth.
+	if body := w.Body.String(); strings.Contains(body, "127.0.0.1") || strings.Contains(body, "connection refused") {
+		t.Errorf("the 502 body carries the backend's topology: %q", body)
 	}
 }

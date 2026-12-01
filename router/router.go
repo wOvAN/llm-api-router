@@ -513,11 +513,15 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 	}
-	if max := r.store.GetSettings().Routing.MaxFallbacks; max > 0 && len(attempts) > max+1 {
-		// The primary plus `max` fallbacks is the whole chain this request may
-		// walk. Capping it keeps a total outage from turning one request into
-		// len(chain) x retry-budget of wasted latency.
-		attempts = attempts[:max+1]
+	// The cap on how many backends this request may walk. Counted in the loop,
+	// against the attempts that were actually sent: a chain whose first members are
+	// unhealthy, cooling down, over quota, too small for the prompt or unable to
+	// speak the dialect has spent no attempts on them, and cutting the LIST to
+	// max+1 would drop the healthy member behind them and answer 502. LiteLLM's
+	// max_fallbacks counts the deployments it calls, for the same reason.
+	maxContacts := 0
+	if m := r.store.GetSettings().Routing.MaxFallbacks; m > 0 {
+		maxContacts = m + 1
 	}
 	if jev != nil && jev.Reason == "blocked" {
 		// Opt-in Noul security gate: the decision model rated the request as
@@ -572,9 +576,16 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 	// Errors from failed attempts, surfaced to the client via
 	// X-Router-Fallback-Errors (preceding attempts only).
 	var attemptErrors []string
+	contacted := 0
 	for i, attempt := range attempts {
 		srv := attempt.server
 		targetModel := attempt.targetModel
+
+		if maxContacts > 0 && contacted >= maxContacts {
+			log.Warnf("[%s] model=%q — stopping at %d backends (settings.routing.max_fallbacks %d), %d members untried",
+				req.URL.Path, model, contacted, maxContacts-1, len(attempts)-i)
+			break
+		}
 
 		// Skip unhealthy servers (except the last attempt — try it anyway)
 		if r.health != nil && !r.health.IsHealthy(srv.ID) && i < len(attempts)-1 {
@@ -814,11 +825,20 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			explicitRetries = true
 		}
 
+		// One backend contacted, however many retries it takes: the cap in
+		// settings.routing.max_fallbacks is a bound on the chain this request walks.
+		contacted++
 		for retry := 0; ; retry++ {
 			// The upstream client consumes req.Body on each attempt; rebuild it
-			// so a retry sends a fresh body.
+			// so a retry sends a fresh body. GetBody travels with it: net/http
+			// replays a POST it failed to write on a stale pooled connection only
+			// when it can re-read the body, and the replay must be THIS attempt's
+			// bytes (the client's original would carry the un-rewritten model).
 			req.Body = io.NopCloser(bytes.NewReader(rewrittenBody))
 			req.ContentLength = int64(len(rewrittenBody))
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(rewrittenBody)), nil
+			}
 			rh.Retries = retry
 			meta.retries = retry
 
@@ -830,7 +850,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 				if r.health != nil {
 					r.health.MarkHealthy(srv.ID)
 				}
-				if r.rateLimit != nil {
+				if r.rateLimit != nil && !callerCredentialFailure(srv, pm.StatusCode) {
 					if pm.StatusCode >= 400 {
 						// The backend's Retry-After (429) is the cooldown length
 						// when it sent one — a busy server is benched for exactly
@@ -1001,7 +1021,17 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 	r.record(req, requestStart, model, attempts[0].targetModel, attempts[0].server.ID, proxy.ProxyMetrics{}, http.StatusBadGateway, errorBody, len(attempts) > 1, apiType, jev, meta)
 
 	log.Errorf("[%s] model=%q — all backends failed: %v", req.URL.Path, model, lastErr)
-	refuseRetryable(w, fmt.Sprintf("all backends failed: %v", lastErr), http.StatusBadGateway)
+	// A transport error is a Go `*url.Error` naming the backend's host and port, and
+	// this body is the one a client quotes, so the answer states the outcome and the
+	// log keeps the topology (see proxy.midStreamErrorMessage for the same boundary).
+	// A backend's own answer carries no topology and IS the fact the client can act
+	// on, so a run that ended on one we could not serve (an SSE-form 5xx on a
+	// converted attempt) is quoted.
+	msg := "all backends failed"
+	if proxy.IsBackendAnswer(lastErr) {
+		msg = fmt.Sprintf("all backends failed: %v", lastErr)
+	}
+	refuseRetryable(w, msg, http.StatusBadGateway)
 }
 
 // serveLastAnswer delivers the last buffered backend answer (429/5xx, no byte of
@@ -1063,6 +1093,17 @@ func (r *Router) serveLastAnswer(w http.ResponseWriter, req *http.Request, reque
 		req.URL.Path, model, answer.serverID, resp.StatusCode)
 }
 
+// callerCredentialFailure reports an auth rejection that belongs to the caller and
+// not to the backend: with no `api_key` configured, the client's own
+// Authorization/x-api-key ride upstream, so a 401/403 is that key being refused.
+// Cooling the server on it hands any client with an expired key a kill switch over
+// a shared backend for the whole cooldown. LiteLLM's `is_caller_credential_failure`
+// suppresses the cooldown on the same reading (the failure "is the caller's",
+// router_utils/cooldown_handlers.py).
+func callerCredentialFailure(srv *domain.Server, status int) bool {
+	return srv.APIKey == "" && (status == http.StatusUnauthorized || status == http.StatusForbidden)
+}
+
 // refuse answers a request the router authored the answer for: no backend was
 // asked, so a client-side retry policy has nothing to gain from a replay.
 // `x-should-retry` is read BEFORE every classifier by the SDK-side policies
@@ -1077,12 +1118,14 @@ func refuse(w http.ResponseWriter, msg string, code int) {
 }
 
 // refuseRetryable answers a request the router authored whose answer is a
-// transient transport condition rather than a policy: "all backends failed"
-// quotes connection errors, which is the one outcome a replay is known to fix
-// (a backend mid-restart closes every pooled connection in turn, and the next
-// attempt lands once it is back). LiteLLM authors a 500 for the same outcome and
-// never marks it non-retryable, so its clients' own predicate retries it; the
-// header says the same thing on the name the harnesses read first.
+// transient transport condition rather than a policy: "all backends failed" is a
+// run in which every backend refused or dropped the connection, which is the one
+// outcome a replay is known to fix (a backend mid-restart closes every pooled
+// connection in turn, and the next attempt lands once it is back). LiteLLM authors
+// a 500 for the same outcome and never marks it non-retryable, so its clients' own
+// predicate retries it; the header says the same thing on the name the harnesses
+// read first. The body states the outcome, not the transport error — see
+// proxy.midStreamErrorMessage for the same boundary.
 func refuseRetryable(w http.ResponseWriter, msg string, code int) {
 	w.Header().Set("X-Should-Retry", "true")
 	http.Error(w, msg, code)

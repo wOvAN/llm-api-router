@@ -1462,7 +1462,7 @@ func TestSendMidStreamErrorAnthropic(t *testing.T) {
 	if !strings.Contains(got, "event: error") {
 		t.Errorf("expected 'event: error' line, got: %q", got)
 	}
-	if !strings.Contains(got, `"type":"error"`) || !strings.Contains(got, `"message":"boom"`) {
+	if !strings.Contains(got, `"type":"error"`) || !strings.Contains(got, `"message":"upstream SSE stream failed"`) {
 		t.Errorf("expected Anthropic error JSON body, got: %q", got)
 	}
 	if !strings.HasSuffix(got, "\n\n") {
@@ -1483,8 +1483,37 @@ func TestSendMidStreamErrorTerminatesEvent(t *testing.T) {
 	if strings.Contains(got, `\n\n`) {
 		t.Errorf("event contains literal backslash-n (raw-string bug), got: %q", got)
 	}
-	if strings.Contains(got, `[error: boom]`) == false {
-		t.Errorf("expected escaped message in event, got: %q", got)
+	if !strings.Contains(got, `[error: upstream SSE stream failed]`) {
+		t.Errorf("expected the fixed message in the event, got: %q", got)
+	}
+}
+
+func TestSendMidStreamErrorKeepsTheTopologyOutOfTheClientFrame(t *testing.T) {
+	// The transport error this frame replaces is a Go `*url.Error`: it names the
+	// backend scheme, host and port. The client's logs, its UI and every quote of
+	// it are outside our trust boundary, so the frame states that the stream died
+	// and the router's log keeps the address. The wording is one pi's retry
+	// classifier lists, so the fixed text is still actionable.
+	const transport = `Post "http://10.0.4.17:8080/v1/chat/completions": EOF`
+
+	anthropic := &testResponseWriter{header: make(http.Header)}
+	sendMidStreamError(anthropic, fmt.Errorf("%s", transport), true)
+	got := string(anthropic.buf)
+	if strings.Contains(got, "10.0.4.17") || strings.Contains(got, "8080") {
+		t.Errorf("the frame carries the backend address:\n%s", got)
+	}
+	if !strings.HasPrefix(got, "event: error\n") || !strings.Contains(got, "upstream SSE stream failed") {
+		t.Errorf("expected a typed Anthropic error frame with the fixed message:\n%s", got)
+	}
+
+	openai := &testResponseWriter{header: make(http.Header)}
+	sendMidStreamError(openai, fmt.Errorf("%s", transport), false)
+	got = string(openai.buf)
+	if strings.Contains(got, "10.0.4.17") {
+		t.Errorf("the frame carries the backend address:\n%s", got)
+	}
+	if !strings.Contains(got, `"finish_reason":"error"`) || !strings.Contains(got, "upstream SSE stream failed") {
+		t.Errorf("expected the OpenAI error chunk with the fixed message:\n%s", got)
 	}
 }
 

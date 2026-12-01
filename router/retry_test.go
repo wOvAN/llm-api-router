@@ -1,6 +1,7 @@
 package router
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -138,5 +139,64 @@ func TestHandleRequestIDHeaderAndMetric(t *testing.T) {
 	echoed, echoedMetric := run("req-42")
 	if echoed != "req-42" || echoedMetric != "req-42" {
 		t.Fatalf("the client's own id must be reused: header=%q metric=%q", echoed, echoedMetric)
+	}
+}
+
+// net/http replays a POST it failed to write on a stale pooled connection only
+// when it can re-read the body (transport.shouldRetryRequest). Without a GetBody
+// over the bytes this attempt is sending, a keep-alive the backend closed while we
+// sat idle is an EOF to us, and the attempt spends its backoff ladder on a
+// connection that no longer exists. The closure must describe THIS attempt: the
+// Go server fills GetBody from the client's original body, so replaying that would
+// send the un-rewritten model name to the backend.
+func TestHandleKeepsABodyTheTransportCanReplay(t *testing.T) {
+	var served string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Errorf("read upstream body: %v", err)
+		}
+		served = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`))
+	}))
+	t.Cleanup(backend.Close)
+
+	r, store, _, _ := newTestRouter(t)
+	if err := store.AddServer(&domain.Server{
+		ID: "s", Name: "S", URL: backend.URL, APITypes: []domain.APIType{domain.APITypeOpenAI},
+	}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	if err := store.AddRule(&domain.RoutingRule{
+		IncomingModels: []string{"client-name"}, TargetModel: "backend-name", ServerID: "s", Enabled: true,
+	}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"client-name","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s)", w.Code, w.Body)
+	}
+	if !strings.Contains(served, `"model":"backend-name"`) {
+		t.Fatalf("the backend did not get the rewritten name: %s", served)
+	}
+
+	rc, err := req.GetBody()
+	if err != nil {
+		t.Fatalf("GetBody: %v", err)
+	}
+	replay, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(replay) != served {
+		t.Errorf("a transport replay would send %q, the backend saw %q", replay, served)
 	}
 }

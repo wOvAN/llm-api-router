@@ -5,6 +5,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"llm-api-router/config"
+	"llm-api-router/domain"
 )
 
 // X-Router-* are the client's instructions to US. A backend has no idea what a
@@ -103,5 +107,61 @@ func TestHandleClientIPIgnoresForgedForwardedHeaders(t *testing.T) {
 		if ip := recent[0].ClientIP; ip != "192.0.2.1" { // httptest's peer address
 			t.Errorf("%s: ClientIP = %q, want the peer address the connection arrived on", name, ip)
 		}
+	}
+}
+
+// A server with no api_key forwards the caller's own Authorization/x-api-key, so
+// a 401 from it is the caller's credential being refused, not the backend
+// refusing us. Cooling the server on that hands every client a kill switch over
+// a shared backend: one expired key benches it for the whole cooldown. LiteLLM's
+// is_caller_credential_failure suppresses the cooldown for the same reason (the
+// failure "is the caller's", cooldown_handlers.py).
+func TestHandleCallerCredentialFailureDoesNotCoolTheServer(t *testing.T) {
+	unauthorized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+		http.Error(w, `{"error":{"type":"authentication_error","message":"invalid x-api-key"}}`, http.StatusUnauthorized)
+	}))
+	t.Cleanup(unauthorized.Close)
+
+	r, store, _, _ := newTestRouter(t)
+	rl := config.NewRateLimiter(5, 60*time.Second, 5*time.Minute)
+	r = New(store, r.metrics, nil, rl, nil, nil, nil)
+
+	// "ours" carries the configured key, "theirs" forwards the caller's.
+	for _, tc := range []struct{ id, model, key string }{
+		{"ours", "own-key-model", "server-key"},
+		{"theirs", "caller-key-model", ""},
+	} {
+		if err := store.AddServer(&domain.Server{
+			ID: tc.id, Name: tc.id, URL: unauthorized.URL, APIKey: tc.key,
+			APITypes: []domain.APIType{domain.APITypeOpenAI},
+		}); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+		if err := store.AddRule(&domain.RoutingRule{
+			IncomingModels: []string{tc.model}, TargetModel: tc.model, ServerID: tc.id, Enabled: true,
+		}); err != nil {
+			t.Fatalf("AddRule: %v", err)
+		}
+	}
+
+	for _, model := range []string{"own-key-model", "caller-key-model"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer the-callers-own-key")
+		w := httptest.NewRecorder()
+		r.Handle(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status = %d, want 401 verbatim (%s)", model, w.Code, w.Body)
+		}
+	}
+
+	if rl.ShouldSkip("theirs") {
+		t.Error("a 401 against the caller's own key cooled the shared server")
+	}
+	if !rl.ShouldSkip("ours") {
+		t.Error("a 401 against the configured key must still cool the server")
 	}
 }

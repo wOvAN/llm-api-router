@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -1409,6 +1410,16 @@ func extractModelFromJSON(data []byte) string {
 	return ""
 }
 
+// IsBackendAnswer reports an error that IS a backend's own HTTP answer (its status
+// and body), as opposed to a transport failure. It is the distinction that decides
+// what a client may be told: a backend answer carries no internal topology, while a
+// Go `*url.Error` names the backend's host and port.
+func IsBackendAnswer(err error) bool {
+	var se *StreamErrorResponse
+	var ue *UpstreamResponseError
+	return errors.As(err, &se) || errors.As(err, &ue)
+}
+
 // MidStreamError is returned when the backend fails after headers have already
 // been sent to the client. Unlike pre-response errors, mid-stream errors cannot
 // trigger fallback because the client already received a partial response.
@@ -1662,7 +1673,10 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 			proxyReq.Header.Del(h)
 		}
 	}
-	proxyReq.GetBody = nil
+	// GetBody is deliberately NOT cleared: it is what lets net/http replay this
+	// POST on a fresh connection after it failed to write it on a stale pooled
+	// keep-alive (transport.shouldRetryRequest). The router sets it to the bytes of
+	// the attempt in flight, so a replay repeats that attempt.
 	proxyReq.RequestURI = "" // Must be empty for client requests (Clone preserves the server-side value)
 
 	// Execute the upstream request (shared client with connection pooling, or a
@@ -1904,23 +1918,30 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 // drop everything else — a bare data: frame on a /messages stream would leave
 // the client with a truncated message and no error. So for Anthropic streams
 // the standard `event: error` frame is sent, which the SDK turns into an API
-// error. Real newlines terminate the SSE event; escapeJSONString keeps the
-// message valid JSON (quotes, backslashes, control chars).
+// error. Real newlines terminate the SSE event. The message text is fixed — see
+// midStreamErrorMessage.
+// midStreamErrorMessage is what the client is told when the backend dies
+// mid-stream. The Go transport error it replaces is a `*url.Error` naming the
+// backend's host and port, and those bytes leave the trust boundary in every
+// screenshot and bug report. The phrase is one pi's retry classifier lists
+// (`upstream.?sse.?stream.?failed`), so a fixed text is still actionable. The
+// real error is logged.
+const midStreamErrorMessage = "upstream SSE stream failed"
+
 func sendMidStreamError(w http.ResponseWriter, err error, anthropic bool) {
 	var errEvent string
 	if anthropic {
 		errEvent = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
-			string(escapeJSONString(err.Error())) + "\"}}\n\n"
+			midStreamErrorMessage + "\"}}\n\n"
 	} else {
-		errEvent = fmt.Sprintf(
-			"data: {\"choices\":[{\"finish_reason\":\"error\",\"delta\":{\"content\":\"[error: %s]\"}}]}\n\n",
-			escapeJSONString(err.Error()),
-		)
+		errEvent = "data: {\"choices\":[{\"finish_reason\":\"error\",\"delta\":{\"content\":\"[error: " +
+			midStreamErrorMessage + "]\"}}]}\n\n"
 	}
 	_, writeErr := w.Write([]byte(errEvent))
 	if writeErr != nil {
 		log.Errorf("failed to send mid-stream error event to client: %v", writeErr)
 	}
+	log.Errorf("backend died mid-stream, client sent %q: %v", midStreamErrorMessage, err)
 	// Flush immediately
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
