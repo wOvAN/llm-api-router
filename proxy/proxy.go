@@ -1923,7 +1923,8 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 // midStreamErrorMessage is what the client is told when the backend dies
 // mid-stream. The Go transport error it replaces is a `*url.Error` naming the
 // backend's host and port, and those bytes leave the trust boundary in every
-// screenshot and bug report. The phrase is one pi's retry classifier lists
+// screenshot and bug report. The phrase is one both pi's and
+// deepseek-harness's retry classifiers list
 // (`upstream.?sse.?stream.?failed`), so a fixed text is still actionable. The
 // real error is logged.
 const midStreamErrorMessage = "upstream SSE stream failed"
