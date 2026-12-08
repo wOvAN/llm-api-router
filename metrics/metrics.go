@@ -57,8 +57,12 @@ func (s *Store) Add(m domain.RequestMetric) {
 
 	if m.NativeDecodeTokPerSec > 0 {
 		m.DecodeTokPerSec = m.NativeDecodeTokPerSec
-	} else if m.DecodeTimeMs > 0 && m.CompletionTokens > 0 {
-		m.DecodeTokPerSec = float64(m.CompletionTokens) / (float64(m.DecodeTimeMs) / 1000.0)
+	} else if m.DecodeTimeMs > 0 && m.CompletionTokens > 1 {
+		// TTFB is the first token's time, so the decode window produced the
+		// N-1 tokens after it. Counting all N overstates the rate by 1/N, and a
+		// one-token answer has no decode interval at all — reporting one for it
+		// invents a throughput nobody measured.
+		m.DecodeTokPerSec = float64(m.CompletionTokens-1) / (float64(m.DecodeTimeMs) / 1000.0)
 	}
 
 	s.recentRequests[s.ringIndex] = m

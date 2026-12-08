@@ -85,8 +85,9 @@ func TestAddComputedFields(t *testing.T) {
 	if got.PrefillTokPerSec < 249 || got.PrefillTokPerSec > 251 {
 		t.Errorf("PrefillTokPerSec = %f, want ~250", got.PrefillTokPerSec)
 	}
-	if got.DecodeTokPerSec < 124.5 || got.DecodeTokPerSec > 125.5 {
-		t.Errorf("DecodeTokPerSec = %f, want ~125", got.DecodeTokPerSec)
+	// 99 tokens after the first, over the 800ms decode window.
+	if got.DecodeTokPerSec < 123.2 || got.DecodeTokPerSec > 124.3 {
+		t.Errorf("DecodeTokPerSec = %f, want ~123.75", got.DecodeTokPerSec)
 	}
 }
 
@@ -329,7 +330,29 @@ func TestSummariesReturnsCopy(t *testing.T) {
 	}
 }
 
-func TestDecodeTokSingleToken(t *testing.T) {
+func TestDecodeTokPerSecCountsTokensAfterTheFirstOne(t *testing.T) {
+	s := New(100)
+	s.Add(domain.RequestMetric{
+		Model:            "gpt-4",
+		ServerID:         "s1",
+		StatusCode:       200,
+		LatencyMs:        1100,
+		TTFBMs:           200,
+		PromptTokens:     50,
+		CompletionTokens: 10,
+	})
+
+	// The first token is what TTFB measures, so the decode window produced the
+	// N-1 that followed it: 9 tokens in 900ms is 10 tok/s. Counting all 10
+	// reports 11.11, a rate 11% too high on a 10-token answer and 100% too high
+	// on a 2-token one.
+	got := s.Recent()[0]
+	if got.DecodeTokPerSec < 9.9 || got.DecodeTokPerSec > 10.1 {
+		t.Errorf("DecodeTokPerSec = %f, want ~10 (the tokens after the first, over the decode window)", got.DecodeTokPerSec)
+	}
+}
+
+func TestDecodeTokPerSecIsNotMeasuredForASingleToken(t *testing.T) {
 	s := New(100)
 	s.Add(domain.RequestMetric{
 		Model:            "gpt-4",
@@ -338,18 +361,15 @@ func TestDecodeTokSingleToken(t *testing.T) {
 		LatencyMs:        1000,
 		TTFBMs:           200,
 		PromptTokens:     50,
-		CompletionTokens: 1, // single-token response
+		CompletionTokens: 1,
 	})
 
-	recent := s.Recent()
-	got := recent[0]
-	// DecodeTimeMs = 1000 - 200 = 800ms
-	// DecodeTokPerSec = 1 / 0.8 = 1.25
-	if got.DecodeTokPerSec <= 0 {
-		t.Errorf("DecodeTokPerSec = %f, want > 0 (single-token response should have non-zero decode speed)", got.DecodeTokPerSec)
-	}
-	if got.DecodeTokPerSec < 1.24 || got.DecodeTokPerSec > 1.26 {
-		t.Errorf("DecodeTokPerSec = %f, want ~1.25", got.DecodeTokPerSec)
+	// One token is the token TTFB already accounts for: the decode window held
+	// nothing, so any rate for it is invented. LiteLLM's stream latency per
+	// output token returns no value for the same case (prometheus.py).
+	got := s.Recent()[0]
+	if got.DecodeTokPerSec != 0 {
+		t.Errorf("DecodeTokPerSec = %f, want 0 (no decode interval to measure)", got.DecodeTokPerSec)
 	}
 }
 
