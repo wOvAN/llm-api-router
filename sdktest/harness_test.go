@@ -25,8 +25,8 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
 	anthropicoption "github.com/anthropics/anthropic-sdk-go/v2/option"
-	"github.com/openai/openai-go/v3"
-	openaioption "github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4"
+	openaioption "github.com/openai/openai-go/v4/option"
 
 	"llm-api-router/config"
 	"llm-api-router/domain"
@@ -127,8 +127,13 @@ func newStack(t *testing.T, backend http.Handler) *stack {
 	}))
 	t.Cleanup(st.proxy.Close)
 
+	// SDK v4 refuses to attach a credential to a plaintext http:// URL, and the
+	// router under test is an httptest server on loopback. The option is scoped
+	// to loopback by the SDK itself, so it cannot hide a real deployment served
+	// over http.
 	st.openai = openai.NewClient(
 		openaioption.WithBaseURL(st.proxy.URL+"/v1"),
+		openaioption.WithUnsafeAllowHTTP(),
 		openaioption.WithAPIKey("client-key"),
 	)
 	st.anthropic = anthropic.NewClient(
