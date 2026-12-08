@@ -2358,7 +2358,11 @@ func TestStreamProxyReportsRetryAfter(t *testing.T) {
 		want         int64
 	}{
 		{"seconds", "7", 7000},
-		{"http-date", time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat), 29000},
+		// http.TimeFormat carries whole seconds, so a date 30s out is read as
+		// anywhere in [29s, 30s] minus the request's own milliseconds: the bound
+		// has to leave the truncation out, or the test fails on the second
+		// boundary it was built on.
+		{"http-date", time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat), 28000},
 		{"garbage", "soon", 0},
 		{"absent", "", 0},
 	} {
