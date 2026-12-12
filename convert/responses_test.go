@@ -273,12 +273,20 @@ func TestResponsesToChatToolChoiceStrings(t *testing.T) {
 	}
 }
 
-func TestResponsesToChatRefusesDocumentPart(t *testing.T) {
-	_, _, err := ResponsesToChat([]byte(`{"model":"m","input":[{"role":"user","content":`+
-		`[{"type":"file","file":{"file_id":"f-1"}}]}]}`), Options{DropParams: true})
-	var e *Error
-	if err == nil || !asError(err, &e) || e.Code != CodeField || e.Field != "file" {
-		t.Fatalf("a file part is the always-400 class: %v", err)
+// The Responses input union names its parts `input_text`, `input_image`,
+// `input_file`, `input_audio`, `input_video_reference` (openai-go's
+// ResponseInputContentUnion), and a part's fields are flat on it. A document,
+// an audio clip and a video reference are material the answer would be ABOUT,
+// so they are the always-400 class the messages spoke's document/audio blocks
+// already are: drop_params must not turn one into a silent drop.
+func TestResponsesToChatRefusesMediaParts(t *testing.T) {
+	for _, typ := range []string{"input_file", "input_audio", "input_video_reference"} {
+		_, _, err := ResponsesToChat([]byte(`{"model":"m","input":[{"role":"user","content":`+
+			`[{"type":"`+typ+`","file_id":"f-1"}]}]}`), Options{DropParams: true})
+		var e *Error
+		if err == nil || !asError(err, &e) || e.Code != CodeField || e.Field != typ {
+			t.Fatalf("%s must stay a 400 even under drop_params: %v", typ, err)
+		}
 	}
 }
 

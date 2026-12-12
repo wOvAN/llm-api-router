@@ -170,14 +170,13 @@ func ResponsesToChat(body []byte, o Options) ([]byte, []string, error) {
 		}
 	}
 	if len(in.Reasoning) > 0 {
-		effort, summary, err := chatReasoningEffort(in.Reasoning, drop)
+		effort, err := chatReasoningEffort(in.Reasoning, drop)
 		if err != nil {
 			return nil, nil, err
 		}
 		if effort != "" {
 			out["reasoning_effort"] = effort
 		}
-		_ = summary
 	}
 	if len(in.Text) > 0 {
 		rf, err := chatResponseFormat(textFormat(in.Text), drop)
@@ -375,10 +374,13 @@ func convertInputItem(it rItem, drop func(string, string) error) (text string, p
 				continue
 			}
 			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": p.ImageURL}})
-		case "file":
-			// A PDF/document: the always-400 class, as on the messages spoke.
-			return "", nil, &Error{Code: CodeField, Field: "file",
-				Msg: refuseFileMsg()}
+		case "input_file", "input_audio", "input_video_reference":
+			// A PDF page, an audio clip or a video reference: material the
+			// answer would be ABOUT, so the always-400 class the messages
+			// spoke's document/audio blocks are - drop_params can not buy it
+			// off, and a silent drop would change what the answer is about.
+			return "", nil, &Error{Code: CodeField, Field: p.Type,
+				Msg: p.Type + " has no Chat Completions representation (the backend can not ingest it)."}
 		default:
 			name := p.Type
 			if name == "" {
@@ -396,10 +398,6 @@ func convertInputItem(it rItem, drop func(string, string) error) (text string, p
 		}
 	}
 	return "", parts, nil
-}
-
-func refuseFileMsg() string {
-	return "file has no Chat Completions representation (a stored file has no bytes for the backend to read)"
 }
 
 // ChatToResponses is the JSON direction of the responses spoke: a Chat
@@ -562,24 +560,24 @@ func itemOutput(it rItem, drop func(string, string) error) (string, error) {
 // chatReasoningEffort maps Responses' `reasoning` object onto chat's
 // `reasoning_effort`. The summary request (the provider returns reasoning text the
 // proxy has no turn for) is reported.
-func chatReasoningEffort(raw json.RawMessage, drop func(string, string) error) (string, bool, error) {
+func chatReasoningEffort(raw json.RawMessage, drop func(string, string) error) (string, error) {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s, false, nil
+		return s, nil
 	}
 	var obj struct {
 		Effort  string `json:"effort"`
 		Summary string `json:"summary"`
 	}
 	if json.Unmarshal(raw, &obj) != nil {
-		return "", false, drop("reasoning", "reasoning is neither a string nor an object")
+		return "", drop("reasoning", "reasoning is neither a string nor an object")
 	}
 	if obj.Summary != "" {
 		if err := drop("reasoning.summary", "chat streams no reasoning summary"); err != nil {
-			return "", false, err
+			return "", err
 		}
 	}
-	return obj.Effort, obj.Summary != "", nil
+	return obj.Effort, nil
 }
 
 // textFormat unwraps Responses' `text: {format: {…}}`. The inner object has
