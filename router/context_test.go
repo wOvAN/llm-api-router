@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -258,5 +259,66 @@ func TestHandleContextWindowGateProbesTheBackendItself(t *testing.T) {
 	}
 	if got := big.Load(); got != 1 {
 		t.Errorf("the 200k backend hit %d times, want 1", got)
+	}
+}
+
+// The listing and the gate must read the same window. A config that declares
+// nothing still advertises what the backend states for its own model (clients
+// size prompts off context_window), an operator declaration still outranks it,
+// and a model the backend says nothing about stays absent rather than 0.
+func TestListModelsReportsTheBackendsOwnContextWindow(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"chat","context_length":32768},{"id":"declared","context_length":1024}]}`))
+			return
+		}
+		answerProbe(w, req)
+	}))
+	defer backend.Close()
+
+	_, store, ms, ts := newTestRouter(t)
+	if err := store.AddServer(&domain.Server{ID: "s1", Name: "S1", URL: backend.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	for _, rule := range []*domain.RoutingRule{
+		{IncomingModels: []string{"chat"}, TargetModel: "chat", ServerID: "s1", Enabled: true},
+		{IncomingModels: []string{"declared"}, TargetModel: "declared", ServerID: "s1", ContextWindow: 8000, Enabled: true},
+		{IncomingModels: []string{"silent"}, TargetModel: "silent", ServerID: "s1", Enabled: true},
+	} {
+		if err := store.AddRule(rule); err != nil {
+			t.Fatalf("AddRule: %v", err)
+		}
+	}
+	r := New(store, ms, nil, nil, nil, ts, config.NewCapabilitiesCache())
+
+	w := httptest.NewRecorder()
+	r.Handle(w, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextWindow *int   `json:"context_window"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /v1/models: %v (%s)", err, w.Body.String())
+	}
+	got := map[string]*int{}
+	for _, m := range payload.Data {
+		got[m.ID] = m.ContextWindow
+	}
+	for id, want := range map[string]int{"chat": 32768, "declared": 8000} {
+		if got[id] == nil {
+			t.Errorf("%s: context_window absent, want %d (the backend states it)", id, want)
+			continue
+		}
+		if *got[id] != want {
+			t.Errorf("%s: context_window = %d, want %d", id, *got[id], want)
+		}
+	}
+	if got["silent"] != nil {
+		t.Errorf("silent: context_window = %d, want absent (nobody states a window)", *got["silent"])
 	}
 }

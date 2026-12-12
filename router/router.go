@@ -1378,15 +1378,27 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 				"target":   rule.TargetModel,
 				"server":   rule.ServerID,
 			}
-			// Clients (Claude Code etc.) read context_window to size prompts.
-			// Omitted entirely when unknown (malformed/0 → absent, per LiteLLM).
-			// A jev rule without its own value reports the pool minimum.
+			// Clients (Claude Code etc.) read context_window to size prompts, and
+			// the request-path gate reads the same number, so the listing must not
+			// be blinder than the gate: the operator's declaration first, then what
+			// the backend states for the target model in its own /v1/models entry.
+			// Omitted entirely when nobody states one - a backend that says nothing
+			// is not a backend with a zero window (per LiteLLM). A jev rule has no
+			// single target, so it reports the pool minimum.
 			cw := rule.ContextWindow
-			if rule.IsJev() && cw == 0 {
-				for _, c := range rule.Jev.EnabledCandidates() {
-					if c.ContextWindow > 0 && (cw == 0 || c.ContextWindow < cw) {
-						cw = c.ContextWindow
+			if cw == 0 {
+				if rule.IsJev() {
+					for _, c := range rule.Jev.EnabledCandidates() {
+						w := c.ContextWindow
+						if w == 0 {
+							w = r.nativeWindow(req, c.ServerID, c.TargetModel)
+						}
+						if w > 0 && (cw == 0 || w < cw) {
+							cw = w
+						}
 					}
+				} else {
+					cw = r.nativeWindow(req, rule.ServerID, rule.TargetModel)
 				}
 			}
 			if cw > 0 {
@@ -1422,6 +1434,20 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 	}); err != nil {
 		log.Errorf("[%s] failed to encode /v1/models response: %v", req.URL.Path, err)
 	}
+}
+
+// nativeWindow reports the context window serverID's backend declares for
+// targetModel in its own /v1/models entry (llama.cpp's `context_length`), 0 when
+// it says nothing. The same source the request-path gate reads, so a listing and
+// a gate never disagree about a model's size. The probe is lazy and cached per
+// server (2s bound, 10min TTL), and a failed probe is cached too, so a polled
+// listing does not re-probe a backend that does not serve one.
+func (r *Router) nativeWindow(req *http.Request, serverID, targetModel string) int {
+	srv, ok := r.store.GetServer(serverID)
+	if !ok {
+		return 0
+	}
+	return r.caps.Context(req.Context(), srv, targetModel)
 }
 
 // anyServerHealthy reports whether at least one server that can serve the rule
