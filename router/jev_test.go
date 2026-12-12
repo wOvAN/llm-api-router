@@ -978,7 +978,10 @@ func jevTestRouter(t *testing.T) (*Router, *config.Store, *metrics.Store) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	ms := metrics.New(100)
-	return New(store, ms, nil, nil, nil, nil, nil), store, ms
+	// A real cache, not nil: these tests exercise the vision/audio candidate
+	// filters, which read the backend's own /v1/models probe. nil is nil-safe
+	// (it fails open), so a nil cache would silently keep every candidate.
+	return New(store, ms, nil, nil, nil, nil, config.NewCapabilitiesCache()), store, ms
 }
 
 func addJevServers(t *testing.T, store *config.Store, decisionURL string) {

@@ -128,12 +128,10 @@ type TraceSettings struct {
 // is LiteLLM's DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS, and a negative value switches
 // the injection off, so such a request is refused naming `max_tokens`. DropParams
 // turns the default refusal (a 400 naming the field) into a silent drop recorded in
-// RequestMetric.ConvertNotes. Probe is reserved for the capability probe (out of
-// scope here).
+// RequestMetric.ConvertNotes.
 type ConvertSettings struct {
 	MaxTokensDefault int  `json:"max_tokens_default,omitempty"`
 	DropParams       bool `json:"drop_params,omitempty"`
-	Probe            bool `json:"probe,omitempty"`
 }
 
 func (c ConvertSettings) MaxTokens() int {

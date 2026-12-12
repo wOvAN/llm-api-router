@@ -1088,12 +1088,11 @@ type loopDetector struct {
 	// is): the loop frame it authors must be readable by that client's SDK.
 	anthropic bool
 	// Ring buffer of recent SSE text contents
-	recent        []string
-	index         int
-	count         int    // number of contents seen
-	detected      bool   // loop already detected
-	written       bool   // WriteHeader already called
-	capturedModel string // backend model name extracted from raw response
+	recent   []string
+	index    int
+	count    int // number of contents seen
+	detected bool
+	written  bool
 }
 
 func newLoopDetector(w http.ResponseWriter, ctx context.Context, anthropic bool) *loopDetector {
@@ -1108,13 +1107,6 @@ func newLoopDetector(w http.ResponseWriter, ctx context.Context, anthropic bool)
 func (d *loopDetector) Write(data []byte) (int, error) {
 	if d.detected {
 		return 0, fmt.Errorf("stream loop detected: backend is repeating content")
-	}
-
-	// Capture backend model name from raw response (before rewriting)
-	if d.capturedModel == "" {
-		if m := extractModelFromData(data); m != "" {
-			d.capturedModel = m
-		}
 	}
 
 	// Extract text content from SSE events
@@ -1377,37 +1369,6 @@ func extractSSEContents(data []byte) []string {
 	}
 
 	return contents
-}
-
-// extractModelFromData extracts the "model" field from raw JSON or SSE data.
-// It handles both streaming (data: {...}) and non-streaming ({...}) formats.
-// Returns the first model name found, or empty string if not found.
-func extractModelFromData(data []byte) string {
-	var model string
-	forEachDataLine(data, func(payload []byte) bool {
-		if m := extractModelFromJSON(payload); m != "" {
-			model = m
-			return true
-		}
-		return false
-	})
-	if model != "" {
-		return model
-	}
-	// Try as plain JSON (non-streaming or data doesn't come in SSE format)
-	return extractModelFromJSON(data)
-}
-
-// extractModelFromJSON extracts the "model" field from a JSON object.
-func extractModelFromJSON(data []byte) string {
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil {
-		return ""
-	}
-	if m, ok := obj["model"].(string); ok && m != "" {
-		return m
-	}
-	return ""
 }
 
 // IsBackendAnswer reports an error that IS a backend's own HTTP answer (its status

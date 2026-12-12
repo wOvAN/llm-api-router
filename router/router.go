@@ -50,9 +50,6 @@ type Router struct {
 // New creates a new Router.
 func New(store *config.Store, m *metrics.Store, health *config.HealthTracker, rateLimit *config.RateLimiter,
 	quota *config.QuotaTracker, tr *trace.Store, caps *config.CapabilitiesCache) *Router {
-	if caps == nil {
-		caps = config.NewCapabilitiesCache()
-	}
 	return &Router{store: store, metrics: m, health: health, rateLimit: rateLimit, quota: quota, trace: tr,
 		caps: caps, jevCache: map[string]jevCacheEntry{},
 		jevSticky: map[string]jevStickyEntry{}, pins: map[string]stickyPin{}}

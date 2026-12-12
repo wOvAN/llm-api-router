@@ -194,8 +194,7 @@
     },
     "convert": {
       "max_tokens_default": 4096,
-      "drop_params": false,
-      "probe": false
+      "drop_params": false
     }
   }
 }
