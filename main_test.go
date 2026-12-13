@@ -262,6 +262,61 @@ func TestReadinessReportsDrain(t *testing.T) {
 	}
 }
 
+// `/health` is the path the rest of this ecosystem answers and probes: llama.cpp
+// (public, no api_key), vLLM, SGLang, audio.cpp and llama-swap all serve it,
+// LiteLLM names it its health path, and opencode's vLLM provider plugin asks it
+// before it will read /v1/models. /readyz already gives the honest answer, so
+// /health is a second name on the same handler — and the pin is on the wiring,
+// because a unit test of readyState cannot see which paths the server routes.
+func TestHealthIsTheReadinessAlias(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatalf("read main.go: %v", err)
+	}
+	routed := false
+	for _, line := range strings.Split(string(src), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, `mux.Handle("/health"`) {
+			continue
+		}
+		routed = true
+		if !strings.Contains(trimmed, "&ready)") {
+			t.Errorf("/health is not wired to the readiness handler: %s", trimmed)
+		}
+	}
+	if !routed {
+		t.Fatal(`main.go routes nothing at /health — the conventional liveness path answers 404`)
+	}
+
+	var rs readyState
+	mux := http.NewServeMux()
+	mux.Handle("/readyz", &rs)
+	mux.Handle("/health", &rs)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	status := func(path string) int {
+		t.Helper()
+		resp, err := srv.Client().Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode
+	}
+	for _, path := range []string{"/health", "/readyz"} {
+		if got := status(path); got != http.StatusOK {
+			t.Errorf("GET %s before the signal: status %d, want 200", path, got)
+		}
+	}
+	rs.SetDraining(true)
+	for _, path := range []string{"/health", "/readyz"} {
+		if got := status(path); got != http.StatusServiceUnavailable {
+			t.Errorf("GET %s while draining: status %d, want 503", path, got)
+		}
+	}
+}
+
 // The router's own view of its backends — who is healthy, who is cooling down
 // and for how long — lives in memory and is visible in the GUI. A Prometheus
 // scrape has to see it too, or the alerting layer is blind to exactly the state

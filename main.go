@@ -261,6 +261,11 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.Handle("/readyz", &ready)
+	// `/health` is the name the rest of this ecosystem uses for the same question
+	// (llama.cpp, vLLM, SGLang, audio.cpp, llama-swap all answer it, LiteLLM names
+	// it its health path, opencode asks it before reading /v1/models), so a probe
+	// pointed at the conventional path gets the honest answer, not a 404.
+	mux.Handle("/health", &ready)
 	mux.Handle("/v1/", apiHandler)
 	// Cohere answers rerank at `/v2/rerank`, and a reranker behind this router is
 	// configured like any other server, so the family has to reach the router too.
