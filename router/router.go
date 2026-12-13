@@ -1403,6 +1403,14 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 			}
 			if cw > 0 {
 				m["context_window"] = cw
+				// The same number under the spellings the harnesses that decode a
+				// /v1/models listing actually read: opencode's litellm plugin takes
+				// max_input_tokens and its vllm plugin max_model_len, and neither
+				// looks for context_window - without these an opencode pointed at
+				// this router compacts at its own 200k default on a backend that
+				// declares 1M. Aliases, not alternatives: one number, three names.
+				m["max_input_tokens"] = cw
+				m["max_model_len"] = cw
 			}
 			// A jev rule has no single target: advertise the pool it picks from.
 			if rule.IsJev() {

@@ -298,27 +298,44 @@ func TestListModelsReportsTheBackendsOwnContextWindow(t *testing.T) {
 
 	var payload struct {
 		Data []struct {
-			ID            string `json:"id"`
-			ContextWindow *int   `json:"context_window"`
+			ID             string `json:"id"`
+			ContextWindow  *int   `json:"context_window"`
+			MaxInputTokens *int   `json:"max_input_tokens"`
+			MaxModelLen    *int   `json:"max_model_len"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode /v1/models: %v (%s)", err, w.Body.String())
 	}
-	got := map[string]*int{}
+	type windows struct{ cw, mit, mml *int }
+	got := map[string]windows{}
 	for _, m := range payload.Data {
-		got[m.ID] = m.ContextWindow
+		got[m.ID] = windows{m.ContextWindow, m.MaxInputTokens, m.MaxModelLen}
 	}
+	if len(got) != 3 {
+		t.Fatalf("listed %d models, want 3: %s", len(got), w.Body.String())
+	}
+	// The same number under every spelling a harness decodes off this listing:
+	// opencode's litellm plugin reads max_input_tokens, its vllm plugin
+	// max_model_len, and neither reads context_window - so a client that only
+	// knows those two would compact at its own default on a 1M backend.
 	for id, want := range map[string]int{"chat": 32768, "declared": 8000} {
-		if got[id] == nil {
-			t.Errorf("%s: context_window absent, want %d (the backend states it)", id, want)
-			continue
-		}
-		if *got[id] != want {
-			t.Errorf("%s: context_window = %d, want %d", id, *got[id], want)
+		for field, p := range map[string]*int{
+			"context_window": got[id].cw, "max_input_tokens": got[id].mit, "max_model_len": got[id].mml,
+		} {
+			switch {
+			case p == nil:
+				t.Errorf("%s: %s absent, want %d", id, field, want)
+			case *p != want:
+				t.Errorf("%s: %s = %d, want %d", id, field, *p, want)
+			}
 		}
 	}
-	if got["silent"] != nil {
-		t.Errorf("silent: context_window = %d, want absent (nobody states a window)", *got["silent"])
+	for field, p := range map[string]*int{
+		"context_window": got["silent"].cw, "max_input_tokens": got["silent"].mit, "max_model_len": got["silent"].mml,
+	} {
+		if p != nil {
+			t.Errorf("silent: %s = %d, want absent (nobody states a window)", field, *p)
+		}
 	}
 }
