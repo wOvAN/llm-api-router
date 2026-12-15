@@ -28,7 +28,8 @@
       "cooldown_time": 120,
       "tpm_limit": 100000,
       "rpm_limit": 60,
-      "max_parallel_requests": 4
+      "max_parallel_requests": 4,
+      "insecure_tls": false
     },
     "local-audio": {
       "id": "local-audio",

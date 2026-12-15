@@ -791,6 +791,8 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			ResponseHeaderTimeout: time.Duration(srv.ResponseHeaderTimeout) * time.Second,
 			Headers:               srv.Headers,
 			Proxy:                 srv.ProxyURL(),
+			InsecureTLS:           srv.InsecureTLS,
+			TLSCACert:             srv.TLSCACert,
 			UpstreamPath:          plan.Path,
 			Convert:               meta.convert,
 			ConvertNotes:          meta.convertNotes,

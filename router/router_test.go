@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2712,5 +2714,53 @@ func TestHandleRerankIsRoutedAndLabeled(t *testing.T) {
 	}
 	if recent[0].APIEndpoint != "rerank" {
 		t.Errorf("class = %q, want rerank", recent[0].APIEndpoint)
+	}
+}
+
+// The per-server certificate flag has to reach the attempt, not only the config:
+// a self-signed backend behind `insecure_tls` is served, and the same backend
+// without it is a handshake failure the router can not fall over.
+func TestHandleSelfSignedBackendWithInsecureTLSOrACACert(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-1","model":"gpt-4","choices":[]}`))
+	}))
+	defer backend.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw})
+	if err := os.WriteFile(caPath, cert, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	serve := func(srv domain.Server) int {
+		r, store, _, _ := newTestRouter(t)
+		srv.URL, srv.APITypes = backend.URL, []domain.APIType{domain.APITypeOpenAI}
+		if err := store.AddServer(&srv); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+		if err := store.AddRule(&domain.RoutingRule{IncomingModels: []string{"gpt-4"}, TargetModel: "gpt-4",
+			ServerID: "s1", Enabled: true}); err != nil {
+			t.Fatalf("AddRule: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("X-Router-Retries", "0")
+		w := httptest.NewRecorder()
+		r.Handle(w, req)
+		return w.Result().StatusCode
+	}
+
+	if got := serve(domain.Server{ID: "s1", Name: "s1", InsecureTLS: true}); got != http.StatusOK {
+		t.Errorf("insecure_tls: got status %d, want 200", got)
+	}
+	if got := serve(domain.Server{ID: "s1", Name: "s1", TLSCACert: caPath}); got != http.StatusOK {
+		t.Errorf("tls_ca_cert: got status %d, want 200", got)
+	}
+	if got := serve(domain.Server{ID: "s1", Name: "s1"}); got == http.StatusOK {
+		t.Error("the same backend must fail for a server that declares neither")
 	}
 }

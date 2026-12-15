@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,8 +64,8 @@ var proxyTransports sync.Map // proxy URL -> *http.Transport
 // the one already warm. Transports are cached per (proxy, bound) so connection
 // pooling survives the override, and 0 means the shared transport (the global
 // proxy.ResponseHeaderTimeout).
-func transportFor(proxyURL string, headerTimeout time.Duration) (http.RoundTripper, error) {
-	base, err := TransportFor(proxyURL)
+func transportFor(proxyURL string, headerTimeout time.Duration, insecureTLS bool, caCert string) (http.RoundTripper, error) {
+	base, err := TransportFor(proxyURL, insecureTLS, caCert)
 	if err != nil || headerTimeout <= 0 {
 		return base, err
 	}
@@ -70,7 +73,7 @@ func transportFor(proxyURL string, headerTimeout time.Duration) (http.RoundTripp
 	if !ok {
 		return base, nil
 	}
-	key := fmt.Sprintf("%s|%s", proxyURL, headerTimeout)
+	key := fmt.Sprintf("%s|%s|%t|%s", proxyURL, headerTimeout, insecureTLS, caCert)
 	if cached, ok := headerTimeoutTransports.Load(key); ok {
 		return cached.(*http.Transport), nil
 	}
@@ -90,47 +93,95 @@ var headerTimeoutTransports sync.Map
 // http, https, socks5, socks5h, socks4, socks4a (the latter via
 // golang.org/x/net/proxy). Transport is per proxy, not per server: servers
 // sharing a proxy share its connection pool.
-func TransportFor(proxyURL string) (http.RoundTripper, error) {
-	if proxyURL == "" {
+//
+// insecureTLS buys a backend whose certificate can not be verified - a local
+// llama.cpp/vLLM box with a self-signed one - by skipping verification for that
+// server only; caCert names a PEM bundle that DOES sign it (a private CA), which
+// is verified as usual on top of the system pool. Both are properties of the
+// BACKEND's certificate, so they apply to the origin handshake and never to a
+// proxy's own. insecureTLS wins when both are set.
+func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundTripper, error) {
+	if proxyURL == "" && !insecureTLS && caCert == "" {
 		return upstreamTransport, nil
 	}
-	raw := proxyURL
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
+	var u *url.URL
+	cacheKey := "direct"
+	if proxyURL != "" {
+		raw := proxyURL
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
+		}
+		// Cached per normalized URL, so proxies differing only in spelling share
+		// one connection pool.
+		u, cacheKey = parsed, parsed.String()
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
+	cacheKey += "|" + caCert
+	if insecureTLS || caCert != "" {
+		cacheKey += "|skip"
 	}
-	// Cached per normalized URL, so proxies differing only in spelling share
-	// one connection pool.
-	if cached, ok := proxyTransports.Load(u.String()); ok {
+	if cached, ok := proxyTransports.Load(cacheKey); ok {
 		return cached.(*http.Transport), nil
 	}
 	tr := upstreamTransport.Clone()
-	switch u.Scheme {
-	case "http", "https":
-		tr.Proxy = http.ProxyURL(u)
-	default: // socks5, socks5h, socks4, socks4a
-		dialer, err := xproxy.FromURL(u, xproxy.Direct)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
-		}
-		// Route every dial (plain and TLS) through the SOCKS tunnel; the
-		// transport performs the TLS handshake itself over the returned conn.
-		tr.Proxy = nil
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if dc, ok := dialer.(interface {
-				DialContext(context.Context, string, string) (net.Conn, error)
-			}); ok {
-				return dc.DialContext(ctx, network, addr)
+	if insecureTLS || caCert != "" {
+		// Clone, never mutate: the shared transport serves every other server.
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecureTLS}
+		if caCert != "" && !insecureTLS {
+			pool, err := tlsRoots(caCert)
+			if err != nil {
+				return nil, err
 			}
-			return dialer.Dial(network, addr)
+			tr.TLSClientConfig.RootCAs = pool
+		}
+	}
+	if u != nil {
+		switch u.Scheme {
+		case "http", "https":
+			tr.Proxy = http.ProxyURL(u)
+		default: // socks5, socks5h, socks4, socks4a
+			dialer, err := xproxy.FromURL(u, xproxy.Direct)
+			if err != nil {
+				return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
+			}
+			// Route every dial (plain and TLS) through the SOCKS tunnel; the
+			// transport performs the TLS handshake itself over the returned conn.
+			tr.Proxy = nil
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if dc, ok := dialer.(interface {
+					DialContext(context.Context, string, string) (net.Conn, error)
+				}); ok {
+					return dc.DialContext(ctx, network, addr)
+				}
+				return dialer.Dial(network, addr)
+			}
 		}
 	}
 	// Benign race: concurrent misses may build equivalent transports, last store wins.
-	proxyTransports.Store(u.String(), tr)
+	proxyTransports.Store(cacheKey, tr)
 	return tr, nil
+}
+
+// tlsRoots loads a CA bundle into a pool on top of the system roots: a backend
+// signed by a private CA verifies against both, and a bundle that is missing or
+// holds no certificate is an error naming the file - silently trusting the system
+// pool instead would leave the operator believing their CA is in use.
+func tlsRoots(caCert string) (*x509.CertPool, error) {
+	pemBytes, err := os.ReadFile(caCert)
+	if err != nil {
+		return nil, fmt.Errorf("tls CA cert %s: %w", caCert, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("tls CA cert %s: no certificate found in it", caCert)
+	}
+	return pool, nil
 }
 
 // KeepAliveIdle is the upstream-silence threshold after which StreamProxy
@@ -349,6 +400,11 @@ type RouterHeaders struct {
 	// Not a client-visible header, like Proxy.
 	ResponseHeaderTimeout time.Duration
 	Proxy                 string
+	// InsecureTLS skips certificate verification for this server's own
+	// certificate (a self-signed local backend); TLSCACert names the bundle that
+	// signs it instead. Not client-visible headers, like Proxy.
+	InsecureTLS bool
+	TLSCACert   string
 	// UpstreamPath replaces the client's path when a conversion points the request
 	// at a different endpoint ("" = the client's path). Not a client-visible header.
 	UpstreamPath string
@@ -1643,8 +1699,8 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 	// Execute the upstream request (shared client with connection pooling, or a
 	// per-proxy client when the server configures one for this protocol).
 	client := upstreamClient
-	if rh != nil && (rh.Proxy != "" || rh.ResponseHeaderTimeout > 0) {
-		transport, transportErr := transportFor(rh.Proxy, rh.ResponseHeaderTimeout)
+	if rh != nil && (rh.Proxy != "" || rh.ResponseHeaderTimeout > 0 || rh.InsecureTLS || rh.TLSCACert != "") {
+		transport, transportErr := transportFor(rh.Proxy, rh.ResponseHeaderTimeout, rh.InsecureTLS, rh.TLSCACert)
 		if transportErr != nil {
 			return nil, transportErr
 		}

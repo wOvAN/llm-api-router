@@ -201,7 +201,7 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 		}
 		start := time.Now()
 		resp, err := proxy.AskJev(req.Context(), srv.GetURLForAPIType(domain.APITypeOpenAI), srv.APIKey,
-			j.Model, jevState(text, contextTokens, requested, ids), images, questions, srv.ProxyURL(), timeout)
+			j.Model, jevState(text, contextTokens, requested, ids), images, questions, srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert, timeout)
 		out.LatencyMs = time.Since(start).Milliseconds()
 		if err != nil {
 			log.Warnf("jev decision for %q failed (%s): %v", requested, srv.Name, err)

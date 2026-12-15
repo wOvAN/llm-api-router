@@ -153,7 +153,7 @@ func probeServerCapabilities(ctx context.Context, srv *domain.Server) serverCapa
 		req.Header.Set("x-api-key", srv.APIKey)
 	}
 
-	transport, err := proxy.TransportFor(srv.ProxyURL())
+	transport, err := proxy.TransportFor(srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert)
 	if err != nil {
 		log.Debugf("[capabilities] %s: probe transport: %v", srv.Name, err)
 		return out

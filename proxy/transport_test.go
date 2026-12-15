@@ -28,7 +28,7 @@ func newRecordingProxy(t *testing.T, seen *string, hits *atomic.Int64) *httptest
 }
 
 func TestTransportForDirectAndCached(t *testing.T) {
-	tr, err := TransportFor("")
+	tr, err := TransportFor("", false, "")
 	if err != nil {
 		t.Fatalf("TransportFor(\"\"): %v", err)
 	}
@@ -36,11 +36,11 @@ func TestTransportForDirectAndCached(t *testing.T) {
 		t.Error("empty proxy must return the shared direct transport")
 	}
 
-	first, err := TransportFor("http://proxy.test:3128")
+	first, err := TransportFor("http://proxy.test:3128", false, "")
 	if err != nil {
 		t.Fatalf("TransportFor: %v", err)
 	}
-	second, err := TransportFor("http://proxy.test:3128")
+	second, err := TransportFor("http://proxy.test:3128", false, "")
 	if err != nil {
 		t.Fatalf("TransportFor: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestTransportForDirectAndCached(t *testing.T) {
 		t.Error("same proxy URL must reuse one transport (connection pooling)")
 	}
 
-	schemeless, err := TransportFor("proxy.test:3128")
+	schemeless, err := TransportFor("proxy.test:3128", false, "")
 	if err != nil {
 		t.Fatalf("TransportFor(schemeless): %v", err)
 	}
@@ -56,7 +56,7 @@ func TestTransportForDirectAndCached(t *testing.T) {
 		t.Error("scheme-less proxy URL should normalize to http:// and share the transport")
 	}
 
-	if _, err := TransportFor("://bad proxy"); err == nil {
+	if _, err := TransportFor("://bad proxy", false, ""); err == nil {
 		t.Error("expected error for invalid proxy URL")
 	}
 }
@@ -216,7 +216,7 @@ func TestStreamProxyUsesSocks5Proxy(t *testing.T) {
 }
 
 func TestTransportForRejectsUnknownScheme(t *testing.T) {
-	if _, err := TransportFor("ftp://proxy.test:2121"); err == nil {
+	if _, err := TransportFor("ftp://proxy.test:2121", false, ""); err == nil {
 		t.Error("expected error for unsupported proxy scheme")
 	}
 }

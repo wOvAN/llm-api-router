@@ -64,6 +64,18 @@ type Server struct {
 	// answers the first request minutes later; a warm sibling answers at once,
 	// and the shared bound is the one the warm box needs.
 	ResponseHeaderTimeout int `json:"response_header_timeout,omitempty"`
+	// InsecureTLS skips certificate verification for this backend's own
+	// certificate (false = verify, the default). A local llama.cpp/vLLM box
+	// serves a self-signed one out of the box, and a client that verifies the
+	// chain never reaches it - the handshake fails before the request is sent.
+	// Per server, never global: one box with a private CA must not excuse
+	// every other backend's certificate.
+	InsecureTLS bool `json:"insecure_tls,omitempty"`
+	// TLSCACert is the alternative to InsecureTLS: a PEM bundle on the router's
+	// filesystem that signs this backend's certificate (a private CA), verified on
+	// top of the system roots. Missing or unreadable is an error naming the file,
+	// not a silent fallback. Read once per cached transport.
+	TLSCACert string `json:"tls_ca_cert,omitempty"`
 	// Headers are static headers stamped on every upstream request to this server
 	// (a gateway that requires a tenant id or a routing tag). The configured value
 	// overwrites the client's own header of the same name; the client's other

@@ -98,6 +98,26 @@ func TestGUIServerFormPreservesUnmanagedFields(t *testing.T) {
 	}
 }
 
+// `insecure_tls` is a per-server decision about that server's own certificate, so
+// the form has to offer it per server — and a checkbox that saveServer never
+// sends is a control that lies: the save would report the flag as off.
+func TestGUIServerFormEditsTLSControls(t *testing.T) {
+	src := guiSource(t)
+	for _, id := range []string{"server-insecure-tls", "server-tls-ca"} {
+		if !strings.Contains(src, `id="`+id+`"`) {
+			t.Errorf("the server form has no %s control", id)
+		}
+	}
+	for _, fn := range []string{"async function saveServer()", "async function editServer(id)"} {
+		body := funcBody(t, src, fn)
+		for _, field := range []string{"insecure_tls", "tls_ca_cert"} {
+			if !strings.Contains(body, field) {
+				t.Errorf("%s does not carry %s", fn, field)
+			}
+		}
+	}
+}
+
 // The rule dialog is the same machine with more unmanaged fields: a rule's
 // num_retries and convert, a fallback's convert and context_window, and a jev
 // candidate's convert have no control in the form, so a GUI save of a rule

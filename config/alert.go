@@ -54,7 +54,7 @@ func NewWebhookAlerter(s domain.AlertSettings) Alerter {
 	if s.Proxy != "" {
 		// The URL is never logged: a proxy URL carries credentials as routinely
 		// as a webhook URL carries a channel token.
-		transport, err := proxy.TransportFor(s.Proxy)
+		transport, err := proxy.TransportFor(s.Proxy, false, "")
 		if err != nil {
 			log.Warnf("[alerts] settings.alerts.proxy is not a usable proxy URL (%v) — alerts will go direct", err)
 		} else {

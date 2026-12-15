@@ -51,9 +51,10 @@ const jevMaxResponse = 1 << 20
 // /v1/systemone path is appended with the same dedup the proxy uses) and parses
 // the answers. images (data URLs, llama.cpp accepts max 8) are optional vision
 // input for decision models that support it. proxyURL is the decision server's
-// own proxy, timeout bounds the whole exchange, ctx cancels it (client disconnect
+// own proxy, insecureTLS/caCert are that server's certificate-verification
+// override, timeout bounds the whole exchange, ctx cancels it (client disconnect
 // included).
-func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, images []string, questions map[string]JevQuestion, proxyURL string, timeout time.Duration) (*JevResponse, error) {
+func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, images []string, questions map[string]JevQuestion, proxyURL string, insecureTLS bool, caCert string, timeout time.Duration) (*JevResponse, error) {
 	endpoint := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(endpoint, "/v1") {
 		endpoint += "/v1"
@@ -84,7 +85,7 @@ func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, image
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	transport, err := TransportFor(proxyURL)
+	transport, err := TransportFor(proxyURL, insecureTLS, caCert)
 	if err != nil {
 		return nil, fmt.Errorf("jev transport: %w", err)
 	}

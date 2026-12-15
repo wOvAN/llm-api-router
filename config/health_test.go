@@ -2,9 +2,11 @@ package config
 
 import (
 	"context"
+	"encoding/pem"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -186,5 +188,48 @@ func TestHealthProbeEndpointIsConfigurable(t *testing.T) {
 	tt.checkAll()
 	if !tt.IsHealthy("s1") {
 		t.Errorf("the probe still probes %v, want the configured /ready", seen)
+	}
+}
+
+// A local backend serving a self-signed certificate is unreachable to a client
+// that verifies the chain: the handshake fails before the probe reaches it. The
+// health tracker owns "reachable", so without the per-server flag reaching the
+// probe it benches a perfectly good box and the router skips it forever.
+func TestHealthProbeHonoursInsecureTLSOrACACert(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat"}]}`))
+	}))
+	defer backend.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw})
+	if err := os.WriteFile(caPath, cert, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	newTracker := func(srv domain.Server) *HealthTracker {
+		store, err := NewStore(filepath.Join(t.TempDir(), "config.json"))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		srv.ID, srv.Name, srv.URL = "s1", "s1", backend.URL
+		if err := store.AddServer(&srv); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+		tt := NewHealthTracker(store, time.Hour, nil)
+		tt.MarkUnhealthy("s1")
+		tt.checkAll()
+		return tt
+	}
+
+	if !newTracker(domain.Server{InsecureTLS: true}).IsHealthy("s1") {
+		t.Error("a self-signed backend declared insecure_tls must probe healthy")
+	}
+	if !newTracker(domain.Server{TLSCACert: caPath}).IsHealthy("s1") {
+		t.Error("a self-signed backend whose certificate the operator supplied must probe healthy")
+	}
+	if newTracker(domain.Server{}).IsHealthy("s1") {
+		t.Error("the same backend must stay down for a server that declares neither")
 	}
 }
