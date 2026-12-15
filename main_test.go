@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -472,6 +473,25 @@ func TestListenPortFlagBeatsEnv(t *testing.T) {
 		if got := listenPort(tc.flag); got != tc.want {
 			t.Errorf("-port=%q PORT=%q → %q, want %q", tc.flag, tc.env, got, tc.want)
 		}
+	}
+}
+
+// `-host` is the listen address's other half: every interface by default, and a
+// loopback-only bind one flag away for a box that should not be reachable.
+func TestListenHostDefaultsToEveryInterface(t *testing.T) {
+	for _, tc := range []struct{ flag, want string }{
+		{"", "0.0.0.0"},
+		{"127.0.0.1", "127.0.0.1"},
+		{"::", "::"},
+	} {
+		if got := listenHost(tc.flag); got != tc.want {
+			t.Errorf("-host=%q → %q, want %q", tc.flag, got, tc.want)
+		}
+	}
+	// An IPv6 host has to be bracketed for the address to parse, which is what
+	// net.JoinHostPort does and what the string join would get wrong.
+	if got := net.JoinHostPort(listenHost("::"), "8080"); got != "[::]:8080" {
+		t.Errorf("IPv6 address %q, want [::]:8080", got)
 	}
 }
 

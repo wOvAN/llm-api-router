@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -109,6 +110,7 @@ func main() {
 	// the worst possible moment to find out.
 	checkConfig := flag.Bool("check-config", false, "audit the config file and exit (non-zero on a dangling server reference)")
 	portFlag := flag.String("port", "", "listen port (beats $PORT; default 8080)")
+	hostFlag := flag.String("host", "", "listen address (default 0.0.0.0, every interface)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(Version)
@@ -323,7 +325,9 @@ func main() {
 		http.ServeFileFS(w, req, adminStatic, path)
 	})
 
-	addr := ":" + port
+	// JoinHostPort, not ":"+port: it brackets an IPv6 host, so `-host ::` is a
+	// valid address instead of `:::8080`.
+	addr := net.JoinHostPort(listenHost(*hostFlag), port)
 
 	srv := &http.Server{
 		Addr: addr,
@@ -352,8 +356,8 @@ func main() {
 	}()
 
 	log.Infof("LLM API Router %s starting on %s", Version, addr)
-	log.Infof("Admin GUI: http://localhost%s/admin", addr)
-	log.Infof("API routes: http://localhost%s/v1/*", addr)
+	log.Infof("Admin GUI: http://localhost:%s/admin", port)
+	log.Infof("API routes: http://localhost:%s/v1/*", port)
 	log.Infof("Shutdown drain: %s (DRAIN_TIMEOUT)", drainTimeout())
 	if adminToken == "" {
 		log.Warnf("ADMIN_TOKEN is unset — the admin API (backend keys, routing config) and /metrics are unauthenticated")
@@ -469,4 +473,14 @@ func listenPort(flagValue string) string {
 		return env
 	}
 	return "8080"
+}
+
+// listenHost is the other half of the listen address: every interface by
+// default (what `:port` meant), a loopback-only bind one flag away for a box
+// that should not answer from the LAN.
+func listenHost(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return "0.0.0.0"
 }
