@@ -454,6 +454,27 @@ func TestDrainTimeoutConfigurable(t *testing.T) {
 	}
 }
 
+// A `-port` flag next to the `PORT` env var: a container sets the env, a person
+// running the binary once types the flag. The flag wins, because it is the more
+// specific statement about this run.
+func TestListenPortFlagBeatsEnv(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		env  string
+		want string
+	}{
+		{"", "", "8080"},
+		{"", "9090", "9090"},
+		{"7070", "9090", "7070"},
+		{"7070", "", "7070"},
+	} {
+		t.Setenv("PORT", tc.env)
+		if got := listenPort(tc.flag); got != tc.want {
+			t.Errorf("-port=%q PORT=%q → %q, want %q", tc.flag, tc.env, got, tc.want)
+		}
+	}
+}
+
 // The client-facing edge is where a browser client gets permission to read the
 // routing headers and where a runaway agent loop gets a 429 — so both middlewares
 // have to be on the path a request actually takes, and off the path the admin

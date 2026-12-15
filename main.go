@@ -108,16 +108,14 @@ func main() {
 	// answers 500 "server not found" on every request that rule routes, which is
 	// the worst possible moment to find out.
 	checkConfig := flag.Bool("check-config", false, "audit the config file and exit (non-zero on a dangling server reference)")
+	portFlag := flag.String("port", "", "listen port (beats $PORT; default 8080)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(Version)
 		return
 	}
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
+	port := listenPort(*portFlag)
 
 	configFile := os.Getenv("CONFIG_FILE")
 	if configFile == "" {
@@ -456,4 +454,19 @@ func drainTimeout() time.Duration {
 		return 10 * time.Second
 	}
 	return d
+}
+
+// listenPort resolves the listen port: an explicit `-port` beats `PORT`, which
+// beats the 8080 default. A container sets the env var, a person running the
+// binary once types the flag, and the flag is the more specific statement about
+// this run. The value goes straight into the address, so an unparseable one
+// fails at ListenAndServe exactly as the env var always did.
+func listenPort(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if env := os.Getenv("PORT"); env != "" {
+		return env
+	}
+	return "8080"
 }
