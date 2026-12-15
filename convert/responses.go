@@ -211,6 +211,7 @@ func ResponsesToChat(body []byte, o Options) ([]byte, []string, error) {
 		items = []rItem{{Role: "user", Content: json.RawMessage(strconv.Quote(s))}}
 	}
 	for _, it := range items {
+		role := it.Role
 		switch it.Type {
 		case "function_call":
 			// Chat's arguments is a JSON string, and Responses' is one too: the
@@ -246,8 +247,12 @@ func ResponsesToChat(body []byte, o Options) ([]byte, []string, error) {
 				return nil, nil, err
 			}
 			continue
+		case "agent_message":
+			// The Responses multi-agent beta's user turn (Codex sends one). Chat's
+			// home for it is a plain user message - the same mapping vLLM makes for
+			// it - and dropping the turn would lose what the answer is about.
+			role = "user"
 		}
-		role := it.Role
 		if role == "" {
 			if it.Type != "" {
 				if err := dropItem(&notes, o, it.Type); err != nil {

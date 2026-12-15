@@ -233,6 +233,37 @@ func TestResponsesToChatRefusesReasoningItems(t *testing.T) {
 	}
 }
 
+// The Responses multi-agent beta's user turn (`agent_message`, what Codex sends)
+// has a chat home - a plain user message, the same mapping vLLM makes for it - so
+// it is translated, never reported as an item the target dialect has no turn for.
+func TestResponsesToChatMapsAgentMessageItems(t *testing.T) {
+	in := `{"model":"m","input":[` +
+		`{"type":"agent_message","content":[{"type":"input_text","text":"the other agent said hi"}]},` +
+		`{"role":"user","content":"go"}]}`
+	out, notes, err := ResponsesToChat([]byte(in), Options{})
+	if err != nil {
+		t.Fatalf("an agent_message item must map onto a user turn: %v", err)
+	}
+	m := decodeMap(t, out)
+	msgs, _ := m["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("want the agent turn beside the user turn: %+v", m["messages"])
+	}
+	first, _ := msgs[0].(map[string]any)
+	if first["role"] != "user" {
+		t.Fatalf("an agent_message is a user turn, got %v", first["role"])
+	}
+	// One text part degrades to the plain string form, as it does for every item.
+	if first["content"] != "the other agent said hi" {
+		t.Fatalf("the turn's text must survive: %+v", first["content"])
+	}
+	for _, n := range notes {
+		if strings.HasPrefix(n, "input_item=dropped:") {
+			t.Fatalf("a translated item is not a dropped one: %v", notes)
+		}
+	}
+}
+
 // `previous_response_id` is a promise the router can not keep: it stores nothing,
 // so a continuation would silently answer a truncated conversation. The refusal
 // has to tell the client what to send instead.
