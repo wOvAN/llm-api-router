@@ -84,7 +84,7 @@ func digestStream(raw []byte) Digest {
 				writeStrings(&body, delta["text"])
 				writeStrings(&think, delta["thinking"])
 			}
-		case "message_delta", "response.completed":
+		case "message_delta", "response.completed", "response.incomplete":
 			// Only a real answer overwrites: the frames after message_delta
 			// carry no reason and must not erase it.
 			if fr := firstFinishReason(obj); fr != "" {
@@ -149,6 +149,14 @@ func firstFinishReason(obj map[string]any) string {
 		}
 	}
 	if inner, _ := obj["response"].(map[string]any); inner != nil {
+		// A cutoff names itself: `response.incomplete` carries the reason
+		// (`max_output_tokens`, `context_limit`, ...) beside the status, and the
+		// reason is the half an operator reads.
+		if det, _ := inner["incomplete_details"].(map[string]any); det != nil {
+			if s, _ := det["reason"].(string); s != "" {
+				return s
+			}
+		}
 		if s, _ := inner["status"].(string); s != "" {
 			return s
 		}

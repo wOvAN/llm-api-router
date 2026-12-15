@@ -50,6 +50,28 @@ func TestDigestResponsesStream(t *testing.T) {
 	}
 }
 
+// A generation that hit a limit closes the Responses stream with
+// `response.incomplete` instead (llama.cpp added it: `max_output_tokens`,
+// `context_limit`, `indentation_limit`, `time_limit`), and the answer is intact —
+// only the closing frame changed. Reading just `response.completed` left the
+// trace's finish-reason cell empty exactly on the streams an operator opens a
+// trace for, and the reason inside `incomplete_details` is the useful half.
+func TestDigestResponsesIncompleteStream(t *testing.T) {
+	raw := []byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Half a\"}\n\n" +
+		"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"," +
+		"\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n")
+	d := DigestResponse(raw, "text/event-stream")
+	if d.Text != "Half a" {
+		t.Errorf("text = %q, want the answer the stream did produce", d.Text)
+	}
+	if d.FinishReason != "max_output_tokens" {
+		t.Errorf("finish_reason = %q, want the incomplete reason", d.FinishReason)
+	}
+	if d.Events["response.incomplete"] != 1 {
+		t.Errorf("events = %v, want response.incomplete counted", d.Events)
+	}
+}
+
 func TestDigestAudioStream(t *testing.T) {
 	raw := []byte("event: speech.audio.delta\ndata: {\"type\":\"speech.audio.delta\",\"delta\":\"AAAA\"}\n\n" +
 		"event: transcript.text.delta\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n" +
