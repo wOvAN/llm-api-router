@@ -111,6 +111,8 @@ func main() {
 	checkConfig := flag.Bool("check-config", false, "audit the config file and exit (non-zero on a dangling server reference)")
 	portFlag := flag.String("port", "", "listen port (beats $PORT; default 8080)")
 	hostFlag := flag.String("host", "", "listen address (default 0.0.0.0, every interface)")
+	certFlag := flag.String("tls-cert", "", "TLS certificate file (with -tls-key; both or neither)")
+	keyFlag := flag.String("tls-key", "", "TLS private key file")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(Version)
@@ -118,6 +120,17 @@ func main() {
 	}
 
 	port := listenPort(*portFlag)
+	// Resolved before anything binds: a half-set pair or a path that does not
+	// exist is a startup error naming the flag, not a handshake failure on the
+	// first client after the port is already open.
+	certPath, keyPath, err := tlsPair(*certFlag, *keyFlag)
+	if err != nil {
+		log.Fatalf("TLS: %v", err)
+	}
+	scheme := "http"
+	if certPath != "" {
+		scheme = "https"
+	}
 
 	configFile := os.Getenv("CONFIG_FILE")
 	if configFile == "" {
@@ -356,14 +369,26 @@ func main() {
 	}()
 
 	log.Infof("LLM API Router %s starting on %s", Version, addr)
-	log.Infof("Admin GUI: http://localhost:%s/admin", port)
-	log.Infof("API routes: http://localhost:%s/v1/*", port)
+	log.Infof("Admin GUI: %s://localhost:%s/admin", scheme, port)
+	log.Infof("API routes: %s://localhost:%s/v1/*", scheme, port)
 	log.Infof("Shutdown drain: %s (DRAIN_TIMEOUT)", drainTimeout())
 	if adminToken == "" {
 		log.Warnf("ADMIN_TOKEN is unset — the admin API (backend keys, routing config) and /metrics are unauthenticated")
 	}
 
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if certPath == "" {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Server failed: %v", err)
+		}
+		return
+	}
+	// ServeTLS takes a listener, so the bind is ours: the same address the plain
+	// path uses, and the drain above shuts this server down the same way.
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("Server failed: %v", err)
+	}
+	if err := srv.ServeTLS(l, certPath, keyPath); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server failed: %v", err)
 	}
 }
@@ -483,4 +508,31 @@ func listenHost(flagValue string) string {
 		return flagValue
 	}
 	return "0.0.0.0"
+}
+
+// tlsPair resolves -tls-cert/-tls-key into the two paths ServeTLS wants, or
+// ("", "", nil) when TLS is off and the router serves plain http as before. A
+// half-set pair is a typo with a certificate in it, so it is refused here - at
+// startup, naming the flag - instead of at the first handshake after the port
+// is already bound. A path that does not exist is refused for the same reason.
+func tlsPair(certPath, keyPath string) (string, string, error) {
+	if certPath == "" && keyPath == "" {
+		return "", "", nil
+	}
+	for _, f := range []struct{ flag, partner, path string }{
+		{"-tls-cert", "-tls-key", certPath},
+		{"-tls-key", "-tls-cert", keyPath},
+	} {
+		if f.path == "" {
+			return "", "", fmt.Errorf("%s needs %s: TLS takes both or neither", f.flag, f.partner)
+		}
+		st, err := os.Stat(f.path)
+		if err != nil {
+			return "", "", fmt.Errorf("%s: %w", f.flag, err)
+		}
+		if st.IsDir() {
+			return "", "", fmt.Errorf("%s: %s is a directory, not a certificate", f.flag, f.path)
+		}
+	}
+	return certPath, keyPath, nil
 }

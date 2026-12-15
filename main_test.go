@@ -495,6 +495,40 @@ func TestListenHostDefaultsToEveryInterface(t *testing.T) {
 	}
 }
 
+// TLS is the router terminating it itself, so a half-set pair is a typo with a
+// certificate in it: refuse at startup with the flag's name in the message,
+// rather than bind and fail the first handshake.
+func TestTLSPair(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "cert.pem")
+	key := filepath.Join(dir, "key.pem")
+	for _, p := range []string{cert, key} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if c, k, err := tlsPair("", ""); err != nil || c != "" || k != "" {
+		t.Errorf("both empty → (%q, %q, %v), want TLS off", c, k, err)
+	}
+	_, _, err := tlsPair(cert, "")
+	if err == nil || !strings.Contains(err.Error(), "-tls-key") {
+		t.Errorf("cert without key → %v, want an error naming -tls-key", err)
+	}
+	_, _, err = tlsPair("", key)
+	if err == nil || !strings.Contains(err.Error(), "-tls-cert") {
+		t.Errorf("key without cert → %v, want an error naming -tls-cert", err)
+	}
+	_, _, err = tlsPair(filepath.Join(dir, "nope.pem"), key)
+	if err == nil || !strings.Contains(err.Error(), "nope.pem") {
+		t.Errorf("missing cert → %v, want an error naming the path", err)
+	}
+	c, k, err := tlsPair(cert, key)
+	if err != nil || c != cert || k != key {
+		t.Errorf("both set → (%q, %q, %v), want the paths back", c, k, err)
+	}
+}
+
 // The client-facing edge is where a browser client gets permission to read the
 // routing headers and where a runaway agent loop gets a 429 — so both middlewares
 // have to be on the path a request actually takes, and off the path the admin
