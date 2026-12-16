@@ -1679,6 +1679,16 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 		proxyReq.Header.Set(name, value)
 	}
 	proxyReq.Header.Del("Host")
+	// The encoding of the UPSTREAM response is the router's decision, not the
+	// client's: every writer in the chain (the model rewriter, the SSE frame
+	// buffer, the loop detector, the dialect translator) reads the response bytes,
+	// and none of them can match anything inside a gzip member. Node's fetch
+	// advertises gzip by default, so a compressing backend would hand the client
+	// its own model name and un-framed events, silently - usage extraction is the
+	// one reader that decompresses, so even the metrics stay clean. A server may
+	// always answer identity, and this also keeps a gzipping proxy off the SSE
+	// latency path. (LiteLLM forces the same thing for its streamed audio path.)
+	proxyReq.Header.Set("Accept-Encoding", "identity")
 	// The X-Router-* request namespace is the client's instructions to US (retry
 	// budget, heartbeat interval, routing/conversion overrides). A backend has no
 	// use for any of it, and on a converted attempt the upstream request is a

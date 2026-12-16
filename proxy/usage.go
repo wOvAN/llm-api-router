@@ -247,9 +247,12 @@ func getField(obj map[string]any, path string) map[string]any {
 
 // sglangMetaInfo returns SGLang's per-choice meta_info object from a
 // non-streaming OpenAI chat response (choices[0].meta_info), or nil if absent.
-// SGLang only includes the timing fields there when the client sends
-// return_meta_info=true and the server runs with --enable-metrics; it is never
-// present in stream chunks.
+// It needs return_meta_info=true, which SGLang refuses together with
+// stream=true, so it is never present in stream chunks. Which keys arrive is
+// decided by two gates inside the server: the scheduler block (queue_time and
+// friends) rides the terminal row whether or not the server runs with
+// --enable-metrics, while first_token_latency, decode_throughput and the TTFT
+// phase breakdown need that flag.
 func sglangMetaInfo(obj map[string]any) map[string]any {
 	choices, ok := obj["choices"].([]any)
 	if !ok || len(choices) == 0 {
@@ -434,10 +437,11 @@ func buildMetricsFromData(uc usageCounts, totalTokens int64, native nativeTiming
 		if tps := floatToFloat64(sglangMeta["decode_throughput"]); tps > 0 {
 			pm.TokensPerSec = tps
 		}
-		// The scheduler queue wait was `queue_time` until SGLang replaced it
-		// with a TTFT phase breakdown: the wait is then storage_prefetch_wait
-		// plus other_queue, and other_queue is only emitted when a prefetch
-		// timer was measured, so a partial breakdown stays unknown.
+		// The scheduler queue wait, in SECONDS (queue_duration_s). It defaults to
+		// 0.0 when nothing was measured, which the > 0 gate below keeps unknown,
+		// and since 2026-12-16 it arrives without --enable-metrics. The phase
+		// breakdown behind that flag is the fallback: other_queue is only emitted
+		// when a prefetch timer was measured, so a partial breakdown stays unknown.
 		if s := floatToFloat64(sglangMeta["queue_time"]); s > 0 {
 			pm.QueueMs = s * 1000
 		} else if q := floatToFloat64(sglangMeta["other_queue"]); q > 0 {
