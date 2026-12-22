@@ -144,6 +144,25 @@ func TestGUIRuleFormPreservesUnmanagedFields(t *testing.T) {
 	}
 }
 
+// A disabled fallback could not be re-enabled from the rule dialog: getFallbacks
+// only wrote `enabled` when the checkbox was OFF, so a checked box emitted no key
+// at all - and mergeRows merges the form row INTO the stored one
+// (Object.assign({}, stored, form)), where a missing key keeps the stored value.
+// The saved `enabled: false` therefore survived every re-save and the toggle
+// appeared to do nothing. The form must emit the checkbox state explicitly; the
+// same hole existed for jev candidates.
+func TestGUIEnableTogglesAreExplicit(t *testing.T) {
+	src := guiSource(t)
+	fb := funcBody(t, src, "function getFallbacks()")
+	if !strings.Contains(fb, "fb.enabled = enabledChk.checked") {
+		t.Error("getFallbacks does not emit the fallback checkbox state explicitly; a re-checked box keeps the stored enabled:false through mergeRows")
+	}
+	jev := funcBody(t, src, "function getJevCandidates()")
+	if !strings.Contains(jev, "c.enabled = row.querySelector('.jev-enabled').checked") {
+		t.Error("getJevCandidates does not emit the candidate checkbox state explicitly")
+	}
+}
+
 func TestGUIShowsConversion(t *testing.T) {
 	src := guiSource(t)
 	i := strings.Index(src, "r.convert_notes")

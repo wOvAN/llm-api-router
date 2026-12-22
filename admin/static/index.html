@@ -1282,8 +1282,11 @@ function getFallbacks() {
       if (weightInp && parseInt(weightInp.value, 10) > 1) {
         fb.weight = parseInt(weightInp.value, 10);
       }
-      if (enabledChk && !enabledChk.checked) {
-        fb.enabled = false;
+      // Explicit, never "omit when enabled": mergeRows merges this row INTO the
+      // stored one, where a missing key keeps the stored value - omitting it
+      // would make a re-checked box unable to clear a stored enabled:false.
+      if (enabledChk) {
+        fb.enabled = enabledChk.checked;
       }
       fallbacks.push(fb);
     }
@@ -1442,7 +1445,7 @@ function getJevCandidates() {
     const vision = row.querySelector('.jev-vision').value;
     if (vision === 'true') c.vision = true;
     if (vision === 'false') c.vision = false;
-    if (!row.querySelector('.jev-enabled').checked) c.enabled = false;
+    c.enabled = row.querySelector('.jev-enabled').checked;
     candidates.push(c);
   });
   return candidates;
