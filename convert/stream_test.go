@@ -20,6 +20,21 @@ func emit(s Stream, chunks ...string) string {
 	return b.String()
 }
 
+func TestChatToMessagesStreamFinishReasonError(t *testing.T) {
+	// The proxy's own loop-detector frame is a chunk with finish_reason:"error".
+	// It must become an Anthropic error event, not a normal end_turn close.
+	out := emit(NewChatToMessages(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"loop"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}`,
+		`[DONE]`)
+	if !strings.Contains(out, "event: error") {
+		t.Fatalf("finish_reason error must become an error event:\n%s", out)
+	}
+	if strings.Contains(out, "message_stop") || strings.Contains(out, `"stop_reason":"end_turn"`) {
+		t.Fatalf("an errored stream must not close as a normal end_turn:\n%s", out)
+	}
+}
+
 func TestChatToMessagesStreamText(t *testing.T) {
 	out := emit(NewChatToMessages(),
 		`{"id":"c1","model":"claude","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}`,

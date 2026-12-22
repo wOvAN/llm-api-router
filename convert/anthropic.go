@@ -194,7 +194,11 @@ func MessagesToChat(body []byte, o Options) ([]byte, []string, error) {
 	}
 
 	msgs := make([]any, 0, len(in.Messages)+1)
-	if sys := systemText(in.System); sys != "" {
+	sys, err := systemText(in.System, drop)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sys != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": sys})
 	}
 	for _, m := range in.Messages {
@@ -300,26 +304,36 @@ func isToolNameChars(name string) bool {
 }
 
 // systemText flattens Anthropic's system field — a string or an array of text
-// blocks — into the single system message Chat Completions has.
-func systemText(raw json.RawMessage) string {
+// blocks — into the single system message Chat Completions has. A non-text
+// block has no representation there, so it goes through drop: refused by
+// default, a reported drop under drop_params, never silently lost.
+func systemText(raw json.RawMessage, drop func(string, string) error) (string, error) {
 	if len(raw) == 0 {
-		return ""
+		return "", nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return s, nil
 	}
 	var blocks []aBlock
 	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
+		return "", nil
 	}
 	parts := make([]string, 0, len(blocks))
+	dropped := false
 	for _, b := range blocks {
 		if b.Type == "text" {
 			parts = append(parts, b.Text)
+			continue
+		}
+		if !dropped {
+			if err := drop("system", "non-text system block "+b.Type); err != nil {
+				return "", err
+			}
+			dropped = true
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), nil
 }
 
 // convertMessage maps one Anthropic message to one or more Chat Completions

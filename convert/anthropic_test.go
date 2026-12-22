@@ -158,6 +158,30 @@ func mustFail(t *testing.T, body string) error {
 	return err
 }
 
+// A non-text system block (an image, a document) has no Chat Completions home:
+// it must refuse by default and be a reported drop under drop_params, never
+// vanish silently.
+func TestMessagesToChatNonTextSystemBlock(t *testing.T) {
+	in := `{"model":"m","max_tokens":1,"system":[{"type":"text","text":"be nice"},`+
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA"}}],`+
+		`"messages":[{"role":"user","content":"hi"}]}`
+	code, field, ok := fieldErr(mustFail(t, in), "")
+	if !ok || code != CodeField || field != "system" {
+		t.Fatalf("non-text system block: want refusal naming system, got code=%q field=%q", code, field)
+	}
+	out, notes, err := MessagesToChat([]byte(in), Options{DropParams: true})
+	if err != nil {
+		t.Fatalf("drop_params: %v", err)
+	}
+	if len(notes) != 1 || notes[0] != "system=dropped" {
+		t.Fatalf("drop not reported: %v", notes)
+	}
+	msgs, _ := decode(t, out)["messages"].([]any)
+	if len(msgs) != 2 || msgs[0].(map[string]any)["content"] != "be nice" {
+		t.Fatalf("text system block lost: %v", msgs)
+	}
+}
+
 func TestMessagesToChatImagesBecomeDataURLs(t *testing.T) {
 	in := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[
 		{"type":"text","text":"what is in this?"},

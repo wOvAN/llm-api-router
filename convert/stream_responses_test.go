@@ -120,6 +120,50 @@ func TestChatToResponsesStreamClosesAStreamEndedByDone(t *testing.T) {
 // argument deltas, so each call needs its own item keyed on the chunk's
 // `tool_calls[].index`, and the call's `call_id` is what ties it to the
 // function_call_output the client will send next.
+// The index reappeared with a fresh id: the old call is closed, but its entry
+// must be replaced, not kept - a later delta without an id would otherwise
+// match the stale entry first and merge the new call's arguments into it.
+func TestChatToResponsesStreamToolCallIndexReuse(t *testing.T) {
+	out := emit(NewChatToResponses(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":`+
+			`[{"index":0,"id":"call_a","function":{"name":"fetch","arguments":"{\"a\":"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":`+
+			`[{"index":0,"id":"call_b","function":{"name":"store","arguments":"{\"b\":"}}]}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":`+
+			`[{"index":0,"function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}`,
+		`[DONE]`)
+	var a, b string
+	added := 0
+	for _, f := range strings.Split(out, "\n\n") {
+		if strings.Contains(f, "response.output_item.added") {
+			added++
+		}
+		if !strings.Contains(f, "response.function_call_arguments.done") {
+			continue
+		}
+		_, data, _ := strings.Cut(f, "\n")
+		var ev struct {
+			CallID    string `json:"call_id"`
+			Arguments string `json:"arguments"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(data), "data:")), &ev) != nil {
+			t.Fatalf("arguments.done is not JSON: %s", f)
+		}
+		switch ev.CallID {
+		case "call_a":
+			a = ev.Arguments
+		case "call_b":
+			b = ev.Arguments
+		}
+	}
+	if added != 2 {
+		t.Fatalf("output_item.added count = %d, want 2 (one per call):\n%s", added, out)
+	}
+	if a != `{"a":` || b != `{"b":2}` {
+		t.Fatalf("index reuse merged the new call into the stale one: call_a=%q call_b=%q", a, b)
+	}
+}
+
 func TestChatToResponsesStreamToolCalls(t *testing.T) {
 	out := emit(NewChatToResponses(),
 		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":`+
@@ -231,6 +275,9 @@ func TestChatToResponsesStreamFailsAResponseThatEndedInError(t *testing.T) {
 
 func TestChatToResponsesStreamForwardsAnUpstreamErrorChunk(t *testing.T) {
 	s := NewChatToResponses()
+	// Start the stream first: a response that never opened gets no envelope,
+	// but a started one that dies upstream must close as response.failed.
+	s.WriteFrame([]byte("data: " + `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n"))
 	frames := s.WriteFrame([]byte("data: " + `{"error":{"message":"boom","type":"server_error"}}` + "\n\n"))
 	if len(frames) != 1 || !strings.HasPrefix(string(frames[0]), "event: error\n") {
 		t.Fatalf("an upstream error must become the client's error event: %q", frames)
@@ -238,8 +285,15 @@ func TestChatToResponsesStreamForwardsAnUpstreamErrorChunk(t *testing.T) {
 	if !strings.Contains(string(frames[0]), `"message":"boom"`) {
 		t.Fatalf("the backend's reason is lost: %s", frames[0])
 	}
-	if len(s.FinishFrames()) != 0 {
-		t.Fatal("a stream that ended in an error gets no terminal envelope")
+	finished := ""
+	for _, f := range s.FinishFrames() {
+		finished += string(f)
+	}
+	if !strings.Contains(finished, `"type":"response.failed"`) {
+		t.Fatalf("a started stream that died upstream must close as response.failed:\n%s", finished)
+	}
+	if strings.Contains(finished, "response.completed") {
+		t.Fatalf("a failed stream must not also complete:\n%s", finished)
 	}
 	if !slices.Contains(s.Notes(), "finish_reason=error") {
 		t.Fatalf("notes = %v, want the failure reported", s.Notes())

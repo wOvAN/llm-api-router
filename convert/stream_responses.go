@@ -324,13 +324,18 @@ func (r *chatToResponses) reasoningDelta(s string) [][]byte {
 // item, keyed on the chunk's `tool_calls[].index`.
 func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 	var out [][]byte
+	replaced := -1
 	for i, c := range r.calls {
 		if c.idx != tc.Index {
 			continue
 		}
 		if tc.ID != "" && tc.ID != c.id {
-			// The index reappeared with a fresh id: a new call, not a continuation.
+			// The index reappeared with a fresh id: a new call, not a
+			// continuation. Replace the stale entry in place - keeping it
+			// would make the next id-less delta match it first and merge
+			// the new call's arguments into the old one.
 			out = append(out, r.closeCall(i)...)
+			replaced = i
 			break
 		}
 		if tc.Function.Arguments == "" {
@@ -347,7 +352,12 @@ func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 	if id == "" {
 		id = "call_" + strconv.Itoa(item)
 	}
-	r.calls = append(r.calls, &respCall{idx: tc.Index, item: item, id: id, name: tc.Function.Name})
+	nc := &respCall{idx: tc.Index, item: item, id: id, name: tc.Function.Name}
+	if replaced >= 0 {
+		r.calls[replaced] = nc
+	} else {
+		r.calls = append(r.calls, nc)
+	}
 	out = append(out, r.ev("response.output_item.added", map[string]any{
 		"output_index": item,
 		"item": map[string]any{"id": r.callItemID(id), "type": "function_call",
@@ -355,7 +365,7 @@ func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 	if tc.Function.Arguments == "" {
 		return out
 	}
-	r.calls[len(r.calls)-1].args.WriteString(tc.Function.Arguments)
+	nc.args.WriteString(tc.Function.Arguments)
 	return append(out, r.ev("response.function_call_arguments.delta", map[string]any{
 		"item_id": r.callItemID(id), "output_index": item,
 		"call_id": id, "delta": tc.Function.Arguments}))
@@ -496,9 +506,17 @@ func (r *chatToResponses) FinishFrames() [][]byte {
 		out = append(out, r.handle(r.buf)...)
 		r.buf = nil
 	}
-	if !r.started || r.failed {
+	if !r.started {
 		r.out = out
 		return out
+	}
+	if r.failed && !r.finished {
+		// An upstream error frame or an untranslatable frame ended the stream
+		// after it opened: close it as response.failed, the terminal a client
+		// acts on, instead of leaving the error event as the last word.
+		out = append(out, r.terminal())
+		r.finished = true
+		return append(out, r.done())
 	}
 	if !r.finished {
 		out = append(out, r.closeItems()...)

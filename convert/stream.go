@@ -477,6 +477,20 @@ func blockStart(kind string) map[string]any {
 // so a message_delta arriving twice (finish_reason, then stream end) is the
 // normal shape, and an Anthropic client reads the same stop reason both times.
 func (c *chatToMessages) finish(fr string) [][]byte {
+	if fr == "error" {
+		// The proxy's own loop-detector frame, or a backend that ended the
+		// generation with an error: an Anthropic client must read an error,
+		// not a clean end_turn with message_stop.
+		c.failed = true
+		c.note("finish_reason=error")
+		return [][]byte{frame("error", map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": "upstream stream ended with an error",
+			},
+		})}
+	}
 	c.stop = stopReason(fr)
 	if n := finishNote(fr); n != "" {
 		c.note(n)
