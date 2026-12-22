@@ -61,11 +61,15 @@ func truncationMarker(dropped int64) string {
 }
 
 // stub renders a redaction placeholder: the kind, the size, and a short hash
-// that identifies the payload across requests.
+// of the payload that identifies it across requests.
 func stub(kind string, size int64, raw []byte) string {
 	sum := sha256.Sum256(raw)
-	if len(raw) < sha256.Size {
-		sum = sha256.Sum256(append(append([]byte{}, raw...), make([]byte, sha256.Size-len(raw))...))
-	}
-	return fmt.Sprintf("<%s %s sha256:%x…>", kind, humanBytes(size), sum[:4])
+	return stubDigest(kind, size, sum[:])
+}
+
+// stubDigest renders the same placeholder from a digest already computed over
+// the payload (the capture hashes the whole body as it streams in); hashing
+// the digest again would show a hash of a hash, which identifies nothing.
+func stubDigest(kind string, size int64, digest []byte) string {
+	return fmt.Sprintf("<%s %s sha256:%x…>", kind, humanBytes(size), digest[:4])
 }

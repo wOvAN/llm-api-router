@@ -176,11 +176,22 @@ func (s *Store) List() []Entry {
 	return out
 }
 
-// Get returns one entry by ID (newest wins on an id collision).
+// Get returns one entry by ID (newest wins on an id collision). The scan
+// follows chronological order, newest first: the physical array wraps, so
+// the newest entry can sit at a lower index than an older one.
 func (s *Store) Get(id string) (Entry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := s.count - 1; i >= 0; i-- {
+	if s.count == 0 {
+		return Entry{}, false
+	}
+	newest := s.count - 1
+	if s.count == s.max {
+		// ringIdx is the oldest entry; the newest is just before it.
+		newest = (s.ringIdx - 1 + s.max) % s.max
+	}
+	for k := 0; k < s.count; k++ {
+		i := (newest - k + s.max) % s.max
 		if s.entries[i].ID == id {
 			return s.entries[i], true
 		}

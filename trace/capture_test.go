@@ -1,6 +1,8 @@
 package trace
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -48,6 +50,21 @@ func TestCaptureBinaryResponseIsAStub(t *testing.T) {
 	}
 	if !c.HasResponse() {
 		t.Error("HasResponse must report the bytes seen")
+	}
+}
+
+// The stub hash must be the SHA-256 of the payload itself, not of a digest
+// already computed over it.
+func TestCaptureBinaryStubHashesBody(t *testing.T) {
+	body := []byte("RIFF\x24\x00\x00\x00WAVEfmt ")
+	c := NewCapture("POST", "/v1/audio/speech", "tts", "application/json", []byte(`{"model":"tts","input":"hi"}`))
+	c.ResponseContentType("audio/wav")
+	c.WriteResponse(body)
+
+	sum := sha256.Sum256(body)
+	want := "sha256:" + hex.EncodeToString(sum[:4]) + "…"
+	if e := c.Entry(); !strings.Contains(e.Response, want) {
+		t.Errorf("response = %q, want stub carrying %s", e.Response, want)
 	}
 }
 

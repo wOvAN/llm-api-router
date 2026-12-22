@@ -27,6 +27,25 @@ func TestStoreRingOverwritesOldest(t *testing.T) {
 	}
 }
 
+// On an id collision the newest entry wins. After the ring wraps, the newest
+// entry sits at a lower physical index than an older one, so a plain reverse
+// scan of the array returns the stale copy.
+func TestStoreGetReturnsNewestOnIDCollision(t *testing.T) {
+	s := New(4, domain.TraceSettings{})
+	s.Add(Entry{ID: "a", Request: "1"})
+	s.Add(Entry{ID: "x", Request: "old"})
+	s.Add(Entry{ID: "b", Request: "3"})
+	s.Add(Entry{ID: "c", Request: "4"})
+	s.Add(Entry{ID: "x", Request: "new"})
+	e, ok := s.Get("x")
+	if !ok {
+		t.Fatal("Get must find the id")
+	}
+	if e.Request != "new" {
+		t.Errorf("Get returned %q, want the newest entry", e.Request)
+	}
+}
+
 func TestStoreStartArmsWindowAndFilters(t *testing.T) {
 	s := New(10, domain.TraceSettings{})
 	if s.Armed("gpt", "s1") {

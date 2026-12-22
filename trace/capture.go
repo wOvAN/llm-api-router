@@ -120,7 +120,7 @@ func (c *Capture) Entry() Entry {
 		return e // nothing arrived: the router fills Response from the error body
 	}
 	if isBinaryType(c.respType) {
-		e.Response = stub(coarseKind(c.respType), c.respBytes, c.sha.Sum(nil))
+		e.Response = stubDigest(coarseKind(c.respType), c.respBytes, c.sha.Sum(nil))
 		return e
 	}
 	// The digest reads the stored prefix; a capped body loses whatever the
