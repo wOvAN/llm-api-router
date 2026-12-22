@@ -82,6 +82,52 @@ func TestTransportForInsecureIsItsOwnTransport(t *testing.T) {
 // chain verifies as usual. The file is read per transport, so a missing or
 // unreadable path is an error naming it - silently falling back to the system pool
 // would leave the operator believing their CA is trusted.
+// (insecureTLS, caCert) and (verified, caCert) must not share a cache entry:
+// the transport is built from the first request's flags, so a shared key
+// would silently disable verification for the verified server (or vice versa).
+func TestTransportForInsecureAndCAFileAreDistinct(t *testing.T) {
+	writeCA := func(t *testing.T) string {
+		t.Helper()
+		backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		defer backend.Close()
+		caPath := filepath.Join(t.TempDir(), "ca.pem")
+		cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: backend.Certificate().Raw})
+		if err := os.WriteFile(caPath, cert, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		return caPath
+	}
+
+	for _, firstInsecure := range []bool{true, false} {
+		caPath := writeCA(t)
+		var insecure, verified *http.Transport
+		for _, wantInsecure := range []bool{firstInsecure, !firstInsecure} {
+			tr, err := TransportFor("", wantInsecure, caPath)
+			if err != nil {
+				t.Fatalf("TransportFor(insecure=%v): %v", wantInsecure, err)
+			}
+			ht, ok := tr.(*http.Transport)
+			if !ok {
+				t.Fatalf("transport is %T, want *http.Transport", tr)
+			}
+			if wantInsecure {
+				insecure = ht
+			} else {
+				verified = ht
+			}
+		}
+		if insecure == verified {
+			t.Fatalf("firstInsecure=%v: insecure and CA-verified transports share one cache entry", firstInsecure)
+		}
+		if insecure.TLSClientConfig == nil || !insecure.TLSClientConfig.InsecureSkipVerify {
+			t.Errorf("firstInsecure=%v: insecure transport must skip verification", firstInsecure)
+		}
+		if verified.TLSClientConfig == nil || verified.TLSClientConfig.InsecureSkipVerify || verified.TLSClientConfig.RootCAs == nil {
+			t.Errorf("firstInsecure=%v: verified transport must use the CA pool without skipping", firstInsecure)
+		}
+	}
+}
+
 func TestTransportForTrustsACustomCAFile(t *testing.T) {
 	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

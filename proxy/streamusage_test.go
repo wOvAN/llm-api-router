@@ -32,6 +32,19 @@ func TestEnsureStreamUsageInjectsIncludeUsage(t *testing.T) {
 	}
 }
 
+func TestEnsureStreamUsagePreservesLargeNumbers(t *testing.T) {
+	body := []byte(`{"model":"gpt-4","stream":true,"seed":9007199254740993,"big":123456789012345678901234567890}`)
+	rewritten, strip := EnsureStreamUsage(body, false)
+	if !strip {
+		t.Fatal("expected strip=true when injecting")
+	}
+	for _, want := range []string{`"seed":9007199254740993`, `"big":123456789012345678901234567890`} {
+		if !strings.Contains(string(rewritten), want) {
+			t.Errorf("rewritten body lost %s verbatim: %s", want, rewritten)
+		}
+	}
+}
+
 func TestEnsureStreamUsagePreservesExistingStreamOptions(t *testing.T) {
 	body := []byte(`{"model":"gpt-4","stream":true,"stream_options":{"foo":"bar"}}`)
 	rewritten, _ := EnsureStreamUsage(body, false)

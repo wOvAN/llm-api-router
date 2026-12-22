@@ -119,10 +119,10 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		// one connection pool.
 		u, cacheKey = parsed, parsed.String()
 	}
-	cacheKey += "|" + caCert
-	if insecureTLS || caCert != "" {
-		cacheKey += "|skip"
-	}
+	// The verification policy is part of the key: (insecure, ca) and
+	// (verified, ca) build different transports, and sharing an entry would
+	// silently hand one policy's transport to the other.
+	cacheKey += "|" + caCert + "|insecure=" + strconv.FormatBool(insecureTLS)
 	if cached, ok := proxyTransports.Load(cacheKey); ok {
 		return cached.(*http.Transport), nil
 	}
@@ -698,9 +698,14 @@ func (m *metricsWriter) metrics() ProxyMetrics {
 // Uses json.Marshal for correctness — byte-level replacement can miss edge cases
 // with escaped characters in model names (e.g., GGUF names with / that may be
 // escaped as \/ by json.Marshal but not matched by byte-level search).
+// UseNumber keeps every integer verbatim: a plain Unmarshal turns numbers into
+// float64, and an integer past 2^53 (a large seed, an id) silently changes
+// value on the way to the backend.
 func RewriteModelInBody(body []byte, newModel string) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	if err := dec.Decode(&obj); err != nil {
 		return nil, fmt.Errorf("unmarshal body: %w", err)
 	}
 
@@ -1655,6 +1660,10 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 	streamCtx, cancelStream := context.WithCancel(detachedCtx)
 	defer cancelStream()
 	proxyReq := req.Clone(streamCtx)
+	// req.Clone inherits the client's Host header; net/http sends Request.Host
+	// when set, so a direct backend would see the client's host instead of its
+	// own. Clearing it lets net/http derive the Host from the target URL.
+	proxyReq.Host = ""
 	proxyReq.URL.Scheme = target.Scheme
 	proxyReq.URL.Host = target.Host
 	proxyReq.URL.Path = targetPath
@@ -1715,13 +1724,6 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 			return nil, transportErr
 		}
 		client = &http.Client{Transport: transport}
-		// Through a proxy, net/http builds the absolute-form request line from
-		// req.Host when it is set — and it is set here, inherited from the
-		// client's Host header by req.Clone. Left alone, the proxy would be
-		// asked for the client's host instead of the configured backend.
-		if rh.Proxy != "" {
-			proxyReq.Host = ""
-		}
 	}
 	upstreamResp, err := client.Do(proxyReq)
 	if err != nil {
@@ -1981,17 +1983,24 @@ func sendMidStreamError(w http.ResponseWriter, err error, anthropic bool) {
 // connection stays open so a reverse-proxy backend finishes the generation
 // instead of seeing a closed socket (i.e. cancel) mid-stream. Bounded by
 // timeout so a wedged backend cannot pin the handler goroutine forever.
+// The read runs in its own goroutine because a blocking Read never returns to
+// a deadline checked between reads; closing the body on expiry is what
+// unblocks it.
 func drainUpstreamBody(body io.ReadCloser, timeout time.Duration) {
-	deadline := time.After(timeout)
-	buf := make([]byte, 32*1024)
-	for {
-		select {
-		case <-deadline:
-			return
-		default:
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 32*1024)
+		for {
+			if _, err := body.Read(buf); err != nil {
+				return
+			}
 		}
-		if _, err := body.Read(buf); err != nil {
-			return
-		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		_ = body.Close()
+		<-done
 	}
 }

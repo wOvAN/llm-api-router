@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,77 @@ func TestRewriteModelInBody(t *testing.T) {
 			t.Fatal("expected error for empty body")
 		}
 	})
+}
+
+// The body is decoded into a generic map and re-marshaled, which turns every
+// number into float64: an integer past 2^53 silently changes value on the way
+// to the backend. Numbers must round-trip verbatim.
+func TestRewriteModelInBodyPreservesLargeNumbers(t *testing.T) {
+	input := []byte(`{"model":"gpt-4","seed":9007199254740993,"big":123456789012345678901234567890,"ratio":1.5}`)
+	output, err := RewriteModelInBody(input, "claude-3")
+	if err != nil {
+		t.Fatalf("RewriteModelInBody: %v", err)
+	}
+	for _, want := range []string{`"seed":9007199254740993`, `"big":123456789012345678901234567890`, `"ratio":1.5`} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("output lost %s verbatim: %s", want, output)
+		}
+	}
+}
+
+// A direct upstream request must carry the backend's Host, not the client's:
+// req.Clone inherits the client's Host header, and net/http sends Request.Host
+// when it is set.
+func TestStreamProxySendsUpstreamHost(t *testing.T) {
+	var gotHost atomic.Value
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost.Store(r.Host)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"gpt-4"}`))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	rec := httptest.NewRecorder()
+	if _, err := StreamProxy(context.Background(), backend.URL, "", req, rec, "gpt-4", "gpt-4", nil, false, nil); err != nil {
+		t.Fatalf("StreamProxy: %v", err)
+	}
+	want := strings.TrimPrefix(backend.URL, "http://")
+	if got := gotHost.Load(); got != want {
+		t.Errorf("upstream Host = %v, want %q (the backend's, not the client's)", got, want)
+	}
+}
+
+type blockingReadCloser struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *blockingReadCloser) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *blockingReadCloser) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+// A wedged backend blocks Read forever; the drain timeout is only checked
+// between reads, so without interrupting the read the handler goroutine is
+// pinned past the bound.
+func TestDrainUpstreamBodyInterruptsBlockedRead(t *testing.T) {
+	body := &blockingReadCloser{closed: make(chan struct{})}
+	start := time.Now()
+	drainUpstreamBody(body, 50*time.Millisecond)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("drain took %v, want it bounded by the timeout", elapsed)
+	}
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("the timeout did not close the body to unblock the read")
+	}
 }
 
 func TestExtractUsageFromJSON(t *testing.T) {

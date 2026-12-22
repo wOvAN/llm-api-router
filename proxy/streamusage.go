@@ -22,8 +22,12 @@ import (
 // always_include_stream_usage setting); otherwise the injected artifact is
 // hidden while still being captured in metrics.
 func EnsureStreamUsage(body []byte, alwaysInclude bool) ([]byte, bool) {
+	// UseNumber: a plain Unmarshal turns every number into float64, so an
+	// integer past 2^53 would silently change value on the re-marshal.
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil {
+	if err := dec.Decode(&obj); err != nil {
 		log.Debugf("EnsureStreamUsage: failed to parse request body: %v", err)
 		return body, false
 	}
