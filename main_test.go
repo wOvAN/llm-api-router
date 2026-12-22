@@ -376,6 +376,25 @@ func TestGUIShowsInboundDenials(t *testing.T) {
 	}
 }
 
+func TestServerStateMetricsEscapesServerID(t *testing.T) {
+	health := config.NewHealthTracker(nil, time.Hour, nil)
+	rl := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
+	servers := map[string]*domain.Server{
+		`bad"id`: {ID: `bad"id`},
+		"line\nbreak": {ID: "line\nbreak"},
+	}
+	out := serverStateMetrics(health, rl, servers, 0)
+	if strings.Contains(out, `server="bad"id"`) {
+		t.Errorf("unescaped quote breaks the label: %s", out)
+	}
+	if !strings.Contains(out, `server="bad\"id"`) {
+		t.Errorf("quote must be escaped: %s", out)
+	}
+	if strings.Contains(out, "line\nbreak") {
+		t.Errorf("raw newline in a label value: %s", out)
+	}
+}
+
 func TestServerStateMetricsRendersHealth(t *testing.T) {
 	store, err := config.NewStore(filepath.Join(t.TempDir(), "config.json"))
 	if err != nil {

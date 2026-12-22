@@ -686,6 +686,37 @@ func TestGetConfigDeepCopy(t *testing.T) {
 	}
 }
 
+func TestGetConfigDeepCopiesReferenceFields(t *testing.T) {
+	s := newEmptyStore(t)
+	enabled := true
+	_ = s.AddServer(&domain.Server{
+		ID: "s1", URL: "http://test.com", APITypes: []domain.APIType{domain.APITypeOpenAI},
+		ProxyEnabled: &enabled, Headers: map[string]string{"X-Tenant": "acme"},
+	})
+	s.config.Settings.CORS.Origins = []string{"https://a.example"}
+	s.config.Settings.Trace.Models = []string{"m1"}
+
+	cfg := s.GetConfig()
+	cfg.Servers["s1"].Headers["X-Tenant"] = "hacked"
+	*cfg.Servers["s1"].ProxyEnabled = false
+	cfg.Settings.CORS.Origins[0] = "https://hacked.example"
+	cfg.Settings.Trace.Models[0] = "hacked"
+
+	original, _ := s.GetServer("s1")
+	if original.Headers["X-Tenant"] != "acme" {
+		t.Error("GetConfig shares the Headers map with the live config")
+	}
+	if *original.ProxyEnabled != true {
+		t.Error("GetConfig shares the ProxyEnabled pointer with the live config")
+	}
+	if got := s.GetSettings().CORS.Origins[0]; got != "https://a.example" {
+		t.Error("GetConfig/GetSettings share the CORS.Origins slice with the live config")
+	}
+	if got := s.GetSettings().Trace.Models[0]; got != "m1" {
+		t.Error("GetConfig/GetSettings share the Trace.Models slice with the live config")
+	}
+}
+
 func newEmptyStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()

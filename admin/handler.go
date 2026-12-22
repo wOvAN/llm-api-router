@@ -250,6 +250,7 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 
 	if srv.APIKey != "" {
 		proxyReq.Header.Set("Authorization", "Bearer "+srv.APIKey)
+		proxyReq.Header.Set("x-api-key", srv.APIKey)
 	}
 
 	client, err := probeClient(srv)
@@ -317,6 +318,7 @@ func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 
 	if srv.APIKey != "" {
 		testReq.Header.Set("Authorization", "Bearer "+srv.APIKey)
+		testReq.Header.Set("x-api-key", srv.APIKey)
 	}
 
 	client, err := probeClient(&srv)

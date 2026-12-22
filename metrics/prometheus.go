@@ -77,7 +77,7 @@ func (s *Store) PrometheusMetrics() string {
 		sort.Strings(classes)
 		for _, c := range classes {
 			emit("llm_router_requests_by_status_total", "Requests by HTTP status class.", "counter",
-				lbl+`,status_class="`+escapeLabel(c)+`"`, strconv.Itoa(sum.StatusClassCount[c]))
+				lbl+`,status_class="`+EscapeLabel(c)+`"`, strconv.Itoa(sum.StatusClassCount[c]))
 		}
 
 		histogram := func(name, help string, buckets []int, sumMs int64) {
@@ -108,26 +108,26 @@ func (s *Store) PrometheusMetrics() string {
 // carries the request class, and a bare key is the incoming model name.
 func groupLabels(key string) string {
 	if after, ok := strings.CutPrefix(key, "server:"); ok {
-		return `server="` + escapeLabel(after) + `"`
+		return `server="` + EscapeLabel(after) + `"`
 	}
 	if after, ok := strings.CutPrefix(key, "target:"); ok {
 		server, target, found := strings.Cut(after, ":")
 		if !found {
-			return `server="` + escapeLabel(after) + `"`
+			return `server="` + EscapeLabel(after) + `"`
 		}
-		return `server="` + escapeLabel(server) + `",target_model="` + escapeLabel(target) + `"`
+		return `server="` + EscapeLabel(server) + `",target_model="` + EscapeLabel(target) + `"`
 	}
 	if after, ok := strings.CutPrefix(key, "class:"); ok {
-		return `class="` + escapeLabel(after) + `"`
+		return `class="` + EscapeLabel(after) + `"`
 	}
 	if key != "" {
-		return `model="` + escapeLabel(key) + `"`
+		return `model="` + EscapeLabel(key) + `"`
 	}
 	return ""
 }
 
 // escapeLabel escapes a Prometheus label value.
-func escapeLabel(v string) string {
+func EscapeLabel(v string) string {
 	r := strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n")
 	return r.Replace(v)
 }

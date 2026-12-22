@@ -210,7 +210,10 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 		return false
 	}
 	if srv.APIKey != "" {
+		// Both auth conventions: an Anthropic-compatible backend answers 401
+		// to a probe that sends only Authorization.
 		req.Header.Set("Authorization", "Bearer "+srv.APIKey)
+		req.Header.Set("x-api-key", srv.APIKey)
 	}
 
 	resp, err := (&http.Client{Transport: transport}).Do(req)

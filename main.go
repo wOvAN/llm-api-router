@@ -64,13 +64,13 @@ func serverStateMetrics(health *config.HealthTracker, rl *config.RateLimiter,
 		if health.IsHealthy(id) {
 			healthy = 1
 		}
-		sb.WriteString("llm_router_server_healthy{server=\"" + id + "\"} " + strconv.Itoa(healthy) + "\n")
+		sb.WriteString("llm_router_server_healthy{server=\"" + metrics.EscapeLabel(id) + "\"} " + strconv.Itoa(healthy) + "\n")
 	}
 	sb.WriteString("# HELP llm_router_server_cooldown_seconds Remaining rate-limit cooldown per server.\n")
 	sb.WriteString("# TYPE llm_router_server_cooldown_seconds gauge\n")
 	for _, id := range ids {
 		if d := rl.CooldownRemaining(id); d > 0 {
-			sb.WriteString("llm_router_server_cooldown_seconds{server=\"" + id + "\"} " +
+			sb.WriteString("llm_router_server_cooldown_seconds{server=\"" + metrics.EscapeLabel(id) + "\"} " +
 				strconv.Itoa(int(d.Round(time.Second).Seconds())) + "\n")
 		}
 	}

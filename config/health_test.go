@@ -81,6 +81,31 @@ func TestHealthProbeAcceptsRefusalAsUp(t *testing.T) {
 	}
 }
 
+// Anthropic-compatible backends authenticate with x-api-key, not only
+// Authorization: a probe that sends just one reads as 401/403 on those.
+func TestHealthProbeSendsBothAuthHeaders(t *testing.T) {
+	var auth, apiKey string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth, apiKey = r.Header.Get("Authorization"), r.Header.Get("x-api-key")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	store := newHealthStore(t, backend.URL)
+	srv, _ := store.GetServer("s1")
+	srv.APIKey = "secret"
+	tt := NewHealthTracker(store, time.Hour, nil)
+	tt.MarkUnhealthy("s1")
+	tt.checkAll()
+
+	if auth != "Bearer secret" {
+		t.Errorf("Authorization = %q, want Bearer secret", auth)
+	}
+	if apiKey != "secret" {
+		t.Errorf("x-api-key = %q, want secret", apiKey)
+	}
+}
+
 // The other side of the same gate: a probe that gets no HTTP answer at all is an
 // outage, and must stay down.
 func TestHealthProbeMarksUnreachableServerDown(t *testing.T) {

@@ -130,7 +130,7 @@ func (s *Store) GetConfig() *domain.Config {
 		Servers:         make(map[string]*domain.Server, len(s.config.Servers)),
 		Profiles:        make([]domain.RuleProfile, len(s.config.Profiles)),
 		ActiveProfileID: s.config.ActiveProfileID,
-		Settings:        s.config.Settings,
+		Settings:        cloneSettings(s.config.Settings),
 	}
 
 	for id, srv := range s.config.Servers {
@@ -139,6 +139,16 @@ func (s *Store) GetConfig() *domain.Config {
 		copy(srvCopy.APITypes, srv.APITypes)
 		srvCopy.Protocols = make([]domain.ServerProtocol, len(srv.Protocols))
 		copy(srvCopy.Protocols, srv.Protocols)
+		if srv.Headers != nil {
+			srvCopy.Headers = make(map[string]string, len(srv.Headers))
+			for k, v := range srv.Headers {
+				srvCopy.Headers[k] = v
+			}
+		}
+		if srv.ProxyEnabled != nil {
+			v := *srv.ProxyEnabled
+			srvCopy.ProxyEnabled = &v
+		}
 		cfg.Servers[id] = &srvCopy
 	}
 
@@ -160,7 +170,17 @@ func (s *Store) GetConfig() *domain.Config {
 func (s *Store) GetSettings() domain.Settings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.config.Settings
+	return cloneSettings(s.config.Settings)
+}
+
+// cloneSettings copies a Settings value, including the slices a struct
+// assignment would share with the live config.
+func cloneSettings(in domain.Settings) domain.Settings {
+	out := in
+	out.CORS.Origins = slices.Clone(in.CORS.Origins)
+	out.Trace.Models = slices.Clone(in.Trace.Models)
+	out.Trace.Servers = slices.Clone(in.Trace.Servers)
+	return out
 }
 
 // GetServer returns a server by ID.
