@@ -71,6 +71,27 @@ func TestPrometheusMetricsRendersSeries(t *testing.T) {
 	}
 }
 
+// HELP/TYPE describe a metric family, not a series: they must appear once,
+// before the first sample, or a strict parser rejects the exposition.
+func TestPrometheusMetricsEmitsHelpTypeOnce(t *testing.T) {
+	s := New(100)
+	for _, m := range []string{"gpt-4", "claude"} {
+		s.Add(domain.RequestMetric{
+			Timestamp: time.Now(), Model: m, ServerID: "s1", StatusCode: 200,
+			LatencyMs: 100, TTFBMs: 50, CachedTokens: 0,
+		})
+	}
+	out := s.PrometheusMetrics()
+	for _, header := range []string{
+		"# HELP llm_router_requests_total ", "# TYPE llm_router_requests_total counter",
+		"# HELP llm_router_latency_ms ", "# TYPE llm_router_latency_ms histogram",
+	} {
+		if n := strings.Count(out, header); n != 1 {
+			t.Errorf("%q appears %d times, want exactly 1", header, n)
+		}
+	}
+}
+
 func TestPrometheusMetricsLabelEscaping(t *testing.T) {
 	s := New(100)
 	s.Add(domain.RequestMetric{

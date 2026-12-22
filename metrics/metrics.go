@@ -71,8 +71,8 @@ func (s *Store) Add(m domain.RequestMetric) {
 		s.ringCount++
 	}
 
-	s.updateSummary(m.Model, m)
-	s.updateSummary("server:"+m.ServerID, m)
+	s.updateSummary(m.Model, m, true)
+	s.updateSummary("server:"+m.ServerID, m, true)
 	// Empty target (pass-through rule) means the target is the incoming model.
 	// Keyed by server+target so the same model on different servers stays
 	// separate. Server ID comes first: it must not contain ':' (model names
@@ -81,15 +81,18 @@ func (s *Store) Add(m domain.RequestMetric) {
 	if target == "" {
 		target = m.Model
 	}
-	s.updateSummary("target:"+m.ServerID+":"+target, m)
+	s.updateSummary("target:"+m.ServerID+":"+target, m, true)
 	// Requests of the same shape aggregate together (chat vs speech vs …), so
 	// the GUI's table machinery and the cache-hit maths work per class too.
 	if m.Class != "" {
-		s.updateSummary("class:"+m.Class, m)
+		s.updateSummary("class:"+m.Class, m, true)
 	}
 }
 
-func (s *Store) updateSummary(key string, m domain.RequestMetric) {
+// updateSummary folds one metric into a group. measured=false charges only
+// counts and status classes: a failed attempt has no latency sample, and a
+// zero would read as a measurement.
+func (s *Store) updateSummary(key string, m domain.RequestMetric, measured bool) {
 	sum, ok := s.summaries[key]
 	if !ok {
 		sum = &domain.Summary{}
@@ -106,23 +109,25 @@ func (s *Store) updateSummary(key string, m domain.RequestMetric) {
 		sum.StatusClassCount = make(map[string]int, 5)
 	}
 	sum.StatusClassCount[domain.StatusClass(m.StatusCode)]++
-	sum.LatencyMsBuckets = domain.AddLatencyBucket(sum.LatencyMsBuckets, m.LatencyMs)
-	sum.TTFBMsBuckets = domain.AddLatencyBucket(sum.TTFBMsBuckets, m.TTFBMs)
-	sum.LatencyMsSum += m.LatencyMs
-	sum.TTFBMsSum += m.TTFBMs
 	if m.WasFallback {
 		sum.FallbackCount++
 	}
+	if measured {
+		sum.LatencyMsBuckets = domain.AddLatencyBucket(sum.LatencyMsBuckets, m.LatencyMs)
+		sum.TTFBMsBuckets = domain.AddLatencyBucket(sum.TTFBMsBuckets, m.TTFBMs)
+		sum.LatencyMsSum += m.LatencyMs
+		sum.TTFBMsSum += m.TTFBMs
 
-	if sum.MinLatencyMs == 0 || m.LatencyMs < sum.MinLatencyMs {
-		sum.MinLatencyMs = m.LatencyMs
-	}
-	if m.LatencyMs > sum.MaxLatencyMs {
-		sum.MaxLatencyMs = m.LatencyMs
-	}
+		if sum.MinLatencyMs == 0 || m.LatencyMs < sum.MinLatencyMs {
+			sum.MinLatencyMs = m.LatencyMs
+		}
+		if m.LatencyMs > sum.MaxLatencyMs {
+			sum.MaxLatencyMs = m.LatencyMs
+		}
 
-	sum.AvgLatencyMs = (sum.AvgLatencyMs*float64(sum.TotalRequests-1) + float64(m.LatencyMs)) / float64(sum.TotalRequests)
-	sum.AvgTTFBMs = (sum.AvgTTFBMs*float64(sum.TotalRequests-1) + float64(m.TTFBMs)) / float64(sum.TotalRequests)
+		sum.AvgLatencyMs = (sum.AvgLatencyMs*float64(sum.TotalRequests-1) + float64(m.LatencyMs)) / float64(sum.TotalRequests)
+		sum.AvgTTFBMs = (sum.AvgTTFBMs*float64(sum.TotalRequests-1) + float64(m.TTFBMs)) / float64(sum.TotalRequests)
+	}
 	sum.TotalBytes += m.ResponseSize
 
 	sum.TotalPromptTok += m.PromptTokens
@@ -189,7 +194,7 @@ func (s *Store) RecordAttempt(serverID string, statusCode int) {
 	s.updateSummary("server:"+serverID, domain.RequestMetric{
 		ServerID:   serverID,
 		StatusCode: statusCode,
-	})
+	}, false)
 }
 
 // Summaries returns all aggregated summaries.

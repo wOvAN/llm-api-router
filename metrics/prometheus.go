@@ -29,6 +29,17 @@ func (s *Store) PrometheusMetrics() string {
 	summaries := s.Summaries()
 
 	var sb strings.Builder
+	// HELP/TYPE describe a metric family, not a series: emit each once, before
+	// its first sample, or a strict parser rejects the exposition.
+	seen := map[string]bool{}
+	header := func(name, help, typ string) {
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		sb.WriteString("# HELP " + name + " " + help + "\n")
+		sb.WriteString("# TYPE " + name + " " + typ + "\n")
+	}
 	for groupKey, sum := range summaries {
 		lbl := groupLabels(groupKey)
 		if lbl == "" {
@@ -36,8 +47,7 @@ func (s *Store) PrometheusMetrics() string {
 		}
 
 		emit := func(name, help, typ, labels, value string) {
-			sb.WriteString("# HELP " + name + " " + help + "\n")
-			sb.WriteString("# TYPE " + name + " " + typ + "\n")
+			header(name, help, typ)
 			sb.WriteString(name + "{" + labels + "} " + value + "\n")
 		}
 
@@ -74,8 +84,7 @@ func (s *Store) PrometheusMetrics() string {
 			if len(buckets) == 0 {
 				return
 			}
-			sb.WriteString("# HELP " + name + " " + help + "\n")
-			sb.WriteString("# TYPE " + name + " histogram\n")
+			header(name, help, "histogram")
 			for i, bound := range domain.LatencyBucketsMs {
 				sb.WriteString(name + "_bucket{" + lbl + `,le="` + strconv.FormatInt(bound, 10) + `"} ` +
 					strconv.Itoa(buckets[i]) + "\n")

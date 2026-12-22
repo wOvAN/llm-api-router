@@ -22,6 +22,38 @@ func TestNew(t *testing.T) {
 	}
 }
 
+// A failed attempt has no measured latency: charging it as a zero sample
+// would drag min/average and the P50/P95/P99 buckets down with a value that
+// was never measured. Counts and status classes are the only charge.
+func TestRecordAttemptChargesCountsNotLatency(t *testing.T) {
+	s := New(100)
+	s.Add(domain.RequestMetric{
+		Timestamp: time.Now(), Model: "m", ServerID: "s1", StatusCode: 200,
+		LatencyMs: 100, TTFBMs: 50, CachedTokens: 0,
+	})
+	s.RecordAttempt("s1", 502)
+
+	sum := s.Summaries()["server:s1"]
+	if sum.TotalRequests != 2 {
+		t.Errorf("TotalRequests = %d, want 2 (served + failed attempt)", sum.TotalRequests)
+	}
+	if sum.ErrorCount != 1 {
+		t.Errorf("ErrorCount = %d, want 1", sum.ErrorCount)
+	}
+	if sum.MinLatencyMs != 100 {
+		t.Errorf("MinLatencyMs = %d, want 100 (the failed attempt has no sample)", sum.MinLatencyMs)
+	}
+	if sum.LatencyMsSum != 100 {
+		t.Errorf("LatencyMsSum = %d, want 100", sum.LatencyMsSum)
+	}
+	if sum.AvgLatencyMs != 100 {
+		t.Errorf("AvgLatencyMs = %v, want 100", sum.AvgLatencyMs)
+	}
+	if len(sum.LatencyMsBuckets) > 0 && sum.LatencyMsBuckets[0] != 0 {
+		t.Errorf("zero bucket = %d, want 0 (no invented sample)", sum.LatencyMsBuckets[0])
+	}
+}
+
 func TestAddAndRecent(t *testing.T) {
 	s := New(100)
 
