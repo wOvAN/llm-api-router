@@ -971,3 +971,17 @@ func TestAdminWritesAreLogged(t *testing.T) {
 		t.Errorf("reads must not be audited, got:\n%s", out)
 	}
 }
+
+func TestAdminBodyOverCapIsRejected(t *testing.T) {
+	h, _, _ := newTestHandler(t)
+	// Valid JSON, but the body is over the 1MB admin cap: a server entry is a
+	// few KB of config, so this is a runaway client, not a big server.
+	body := `{"id":"s1","name":"` + strings.Repeat("x", 1<<20) + `","url":"http://localhost:8080","api_types":["openai"]}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/servers", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("got status %d, want 400 for a body over the admin cap", w.Code)
+	}
+}

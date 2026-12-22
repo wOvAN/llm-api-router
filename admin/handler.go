@@ -156,6 +156,20 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// maxAdminBodyBytes bounds an admin JSON body: a server, rule or profile is a
+// few KB of config, so 1MB is generous headroom and an unbounded read is not
+// needed. decodeAdminJSON answers 400 and reports false on any decode error,
+// including one raised by the cap.
+const maxAdminBodyBytes = 1 << 20
+
+func decodeAdminJSON(w http.ResponseWriter, req *http.Request, dst any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAdminBodyBytes)).Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return false
+	}
+	return true
+}
+
 // --- Servers ---
 
 func (h *Handler) listServers(w http.ResponseWriter, req *http.Request) {
@@ -189,8 +203,7 @@ type serverResponse struct {
 
 func (h *Handler) addServer(w http.ResponseWriter, req *http.Request) {
 	var srv domain.Server
-	if err := json.NewDecoder(req.Body).Decode(&srv); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &srv) {
 		return
 	}
 	if srv.ID == "" {
@@ -207,8 +220,7 @@ func (h *Handler) addServer(w http.ResponseWriter, req *http.Request) {
 
 func (h *Handler) updateServer(w http.ResponseWriter, req *http.Request, id string) {
 	var srv domain.Server
-	if err := json.NewDecoder(req.Body).Decode(&srv); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &srv) {
 		return
 	}
 	if err := h.store.UpdateServer(id, &srv); err != nil {
@@ -305,8 +317,7 @@ type modelInfo struct {
 
 func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 	var srv domain.Server
-	if err := json.NewDecoder(req.Body).Decode(&srv); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &srv) {
 		return
 	}
 
@@ -383,8 +394,7 @@ func (h *Handler) listRules(w http.ResponseWriter, req *http.Request) {
 
 func (h *Handler) addRule(w http.ResponseWriter, req *http.Request) {
 	var rule domain.RoutingRule
-	if err := json.NewDecoder(req.Body).Decode(&rule); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &rule) {
 		return
 	}
 	pid := rulesProfileID(req)
@@ -421,8 +431,7 @@ func (h *Handler) updateRule(w http.ResponseWriter, req *http.Request, idxStr st
 	}
 
 	var rule domain.RoutingRule
-	if err := json.NewDecoder(req.Body).Decode(&rule); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &rule) {
 		return
 	}
 	if err := h.validateRule(&rule); err != nil {
@@ -478,8 +487,7 @@ func (h *Handler) addProfile(w http.ResponseWriter, req *http.Request) {
 		Name           string `json:"name"`
 		CopyFromActive bool   `json:"copy_from_active"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &body) {
 		return
 	}
 	id, err := h.store.AddProfile(body.Name, body.CopyFromActive)
@@ -495,8 +503,7 @@ func (h *Handler) renameProfile(w http.ResponseWriter, req *http.Request, id str
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &body) {
 		return
 	}
 	if err := h.store.RenameProfile(id, body.Name); err != nil {
@@ -624,8 +631,7 @@ func (h *Handler) setTrace(w http.ResponseWriter, req *http.Request) {
 		Models  []string `json:"models"`
 		Servers []string `json:"servers"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
+	if !decodeAdminJSON(w, req, &body) {
 		return
 	}
 	if body.Enabled {
