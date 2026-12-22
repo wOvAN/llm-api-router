@@ -80,8 +80,11 @@ func TestQuotaAllowReservesRPMSlotAtomically(t *testing.T) {
 	q := NewQuotaTracker()
 	q.SetLimitOverride(func(id string) (tpm, rpm int64) { return 0, 2 })
 
-	if !q.Allow("srv-1") || !q.Allow("srv-1") {
-		t.Fatal("first two admits should pass")
+	if !q.Allow("srv-1") {
+		t.Fatal("first admit should pass")
+	}
+	if !q.Allow("srv-1") {
+		t.Fatal("second admit should pass")
 	}
 	if q.Allow("srv-1") {
 		t.Error("third admit must be blocked: Allow reserves its slot")
