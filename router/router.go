@@ -860,12 +860,8 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 						r.rateLimit.RecordSuccess(srv.ID)
 					}
 				}
-				// Account quota usage (TPM/RPM) for successful responses: count
-				// the request (RPM) and release the reservation, recording actual
-				// usage (TPM).
-				if r.quota != nil {
-					r.quota.RecordRequest(srv.ID)
-				}
+				// Release the TPM reservation, recording actual usage.
+				// The RPM slot was already taken by the admission check.
 				releaseQuota(int64(pm.TotalTokens))
 
 				if pm.StatusCode >= 400 {
@@ -1527,8 +1523,11 @@ func extractModel(body []byte) (string, error) {
 		case '"':
 			if depth == 1 && i+keyLen <= len(body) && bytes.Equal(body[i:i+keyLen], key) {
 				endOfKey := i + keyLen
-				// Skip longer keys like "model_id" / "model_name".
-				if endOfKey == len(body) || !proxy.IsJSONNameChar(body[endOfKey]) {
+				// Skip longer keys like "model_id" / "model_name", and
+				// values: a "model" string that is not followed by a colon
+				// is content, not a key, and the next colon belongs to
+				// some other field.
+				if endOfKey < len(body) && !proxy.IsJSONNameChar(body[endOfKey]) && isKeyColon(body, endOfKey) {
 					model, found, err := parseModelValue(body, endOfKey)
 					if err != nil {
 						return "", err
@@ -1568,7 +1567,22 @@ func parseModelValue(body []byte, afterKey int) (string, bool, error) {
 	if strEnd < 0 {
 		return "", false, fmt.Errorf("invalid model value")
 	}
-	return strings.TrimSpace(string(body[strStart:strEnd])), true, nil
+	// Decode the JSON string: the raw slice still carries escapes, and the
+	// model name the rule matches on must be the decoded one.
+	var decoded string
+	if err := json.Unmarshal([]byte(`"`+string(body[strStart:strEnd])+`"`), &decoded); err != nil {
+		return "", false, fmt.Errorf("invalid model value")
+	}
+	return strings.TrimSpace(decoded), true, nil
+}
+
+// isKeyColon reports whether the next non-whitespace byte at or after pos is
+// a colon, which is what makes a scanned string a key rather than a value.
+func isKeyColon(body []byte, pos int) bool {
+	for pos < len(body) && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r') {
+		pos++
+	}
+	return pos < len(body) && body[pos] == ':'
 }
 
 // skipString returns the index just past the closing quote of the JSON string

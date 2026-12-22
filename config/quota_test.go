@@ -1,6 +1,8 @@
 package config
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -68,6 +70,39 @@ func TestQuotaRPMBlocksAtLimit(t *testing.T) {
 	q.RecordRequest("srv-1")
 	if q.Allow("srv-1") {
 		t.Error("should be blocked at request limit")
+	}
+}
+
+// Admission must reserve the RPM slot atomically with the check: concurrent
+// requests all passing Allow before any RecordRequest is how a limit gets
+// exceeded in practice.
+func TestQuotaAllowReservesRPMSlotAtomically(t *testing.T) {
+	q := NewQuotaTracker()
+	q.SetLimitOverride(func(id string) (tpm, rpm int64) { return 0, 2 })
+
+	if !q.Allow("srv-1") || !q.Allow("srv-1") {
+		t.Fatal("first two admits should pass")
+	}
+	if q.Allow("srv-1") {
+		t.Error("third admit must be blocked: Allow reserves its slot")
+	}
+
+	q2 := NewQuotaTracker()
+	q2.SetLimitOverride(func(id string) (tpm, rpm int64) { return 0, 3 })
+	var admitted atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if q2.Allow("srv-2") {
+				admitted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if admitted.Load() != 3 {
+		t.Errorf("concurrent admits = %d, want exactly 3", admitted.Load())
 	}
 }
 

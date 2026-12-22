@@ -358,6 +358,73 @@ func TestJevAttemptsSecurity(t *testing.T) {
 // A candidate the backend declares as an audio model (`task` in /v1/models) is
 // dropped from the pool: the decision model must not spend a choice on a server
 // that has no chat completion to serve.
+// The cache key identifies a decision, so it must separate decisions that
+// differ in anything that changes the answer: the rule (its incoming model)
+// and the security gate. A cached blocked decision must not leak into a rule
+// without the gate, and a cached ungated decision must not bypass one.
+func TestJevCacheKeySeparatesRuleAndSecurity(t *testing.T) {
+	ids := []string{"haiku", "sonnet"}
+	base := jevCacheKey("auto", "laya", "pick one", ids, "fix the bug", nil, false)
+	if jevCacheKey("auto", "laya", "pick one", ids, "fix the bug", nil, true) == base {
+		t.Error("security on/off must not share a cache entry")
+	}
+	if jevCacheKey("auto-alt", "laya", "pick one", ids, "fix the bug", nil, false) == base {
+		t.Error("different rules must not share a cache entry")
+	}
+	if jevCacheKey("auto", "laya", "pick one", ids, "fix the bug", nil, false) != base {
+		t.Error("identical inputs must hit the same entry")
+	}
+}
+
+// When every candidate is a known audio model the pool is empty: the decision
+// model must not be asked to pick a backend that cannot answer a text request.
+func TestHandleJevAllAudioCandidatesNoPool(t *testing.T) {
+	decisionHits := 0
+	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		decisionHits++
+		_, _ = w.Write([]byte(`{"answers":{"model":{"type":"choice","choice":"voice","confidence":0.9}}}`))
+	}))
+	defer decision.Close()
+
+	audio := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"voice","task":"tts","object":"model"}]}`))
+	}))
+	defer audio.Close()
+
+	r, store, _ := jevTestRouter(t)
+	_ = store.AddServer(&domain.Server{ID: "decision", Name: "decision", URL: decision.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}})
+	_ = store.AddServer(&domain.Server{ID: "audio", Name: "audio", URL: audio.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}})
+	_ = store.AddRule(&domain.RoutingRule{
+		IncomingModels: []string{"auto"},
+		Router:         domain.RouterJev,
+		Enabled:        true,
+		Jev: &domain.JevRouter{
+			ServerID:    "decision",
+			Model:       "laya",
+			DefaultTier: 0,
+			Candidates: []domain.JevCandidate{
+				{ServerID: "audio", TargetModel: "voice", Tier: 0},
+			},
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"refactor the parser"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	if decisionHits != 0 {
+		t.Errorf("decision model was consulted %d times with an all-audio pool", decisionHits)
+	}
+	// No usable backend: the request is refused before any attempt is made.
+	if w.Result().StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500 (no usable backend)", w.Result().StatusCode)
+	}
+}
+
 func TestHandleJevAudioCandidateFiltered(t *testing.T) {
 	var decisionBody map[string]any
 	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

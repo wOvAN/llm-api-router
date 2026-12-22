@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -101,7 +102,13 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 	// carries a `task`) has no chat completion to serve — drop it from the pool
 	// so the decision model never spends a choice on it. Fails open when the
 	// backend says nothing.
-	if filtered := r.jevAudioPool(req.Context(), pool); len(filtered) > 0 && len(filtered) < len(pool) {
+	filtered := r.jevAudioPool(req.Context(), pool)
+	if len(filtered) == 0 {
+		// Every candidate is a known audio model: nothing left to decide.
+		out.Reason = "no-pool"
+		return nil, out
+	}
+	if len(filtered) < len(pool) {
 		log.Debugf("jev %s: pool filtered to %d text candidates", requested, len(filtered))
 		pool = filtered
 	}
@@ -161,7 +168,7 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 	default:
 		key := ""
 		if j.CacheTTL > 0 {
-			key = jevCacheKey(j.Model, question, ids, text, images)
+			key = jevCacheKey(requested, j.Model, question, ids, text, images, j.Security)
 			if cached, ok := r.jevCacheGet(key); ok {
 				cached.LatencyMs, cached.InputTokens, cached.OutputTokens = 0, 0, 0
 				if cached.Reason == "blocked" {
@@ -460,11 +467,14 @@ type jevCacheEntry struct {
 	expires time.Time
 }
 
-// jevCacheKey identifies a decision: same decision model, question, pool,
-// request text and images → same answer.
-func jevCacheKey(model, question string, ids []string, text string, images []string) string {
+// jevCacheKey identifies a decision: same rule (its incoming model), decision
+// model, question, pool, request text, images and security gate → same answer.
+// The rule and the gate belong in the key: two rules can share a pool and text
+// while differing in whether a harmful request is blocked, and a cached
+// decision from one must never serve the other.
+func jevCacheKey(requested, model, question string, ids []string, text string, images []string, security bool) string {
 	h := sha256.New()
-	for _, s := range []string{model, question, strings.Join(ids, ","), text, strings.Join(images, "\x00")} {
+	for _, s := range []string{requested, model, question, strings.Join(ids, ","), text, strings.Join(images, "\x00"), strconv.FormatBool(security)} {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}

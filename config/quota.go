@@ -51,6 +51,11 @@ func (q *QuotaTracker) SetLimitOverride(fn func(id string) (tpm, rpm int64)) {
 // without limits (or with limits not yet reached) is always allowed;
 // requests are blocked at the limit boundary. Only the last attempt is
 // allowed to exceed the quota (handled by the router).
+//
+// Admission reserves the request's RPM slot atomically with the check: a
+// check-then-record split lets every concurrent request through before any
+// of them is recorded, and the limit is exceeded in practice. The slot is
+// therefore taken here, under the lock, for every admitted attempt.
 func (q *QuotaTracker) Allow(id string) bool {
 	if q == nil {
 		return true
@@ -68,7 +73,6 @@ func (q *QuotaTracker) Allow(id string) bool {
 
 	if rpm > 0 {
 		reqs := pruneTimes(q.requests[id], cutoff)
-		q.requests[id] = reqs
 		if int64(len(reqs)) >= rpm {
 			log.Debugf("[quota] %s blocked: %d requests/min (limit %d)", id, len(reqs), rpm)
 			return false
@@ -86,6 +90,7 @@ func (q *QuotaTracker) Allow(id string) bool {
 			return false
 		}
 	}
+	q.requests[id] = append(pruneTimes(q.requests[id], cutoff), now)
 	return true
 }
 

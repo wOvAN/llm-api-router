@@ -226,6 +226,18 @@ func TestExtractModel(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// A "model" VALUE is not a key: the next colon belongs to another
+			// field, so this body has no top-level model at all.
+			name:    "model as a value is not a key",
+			body:    []byte(`{"foo":"model","bar":"x"}`),
+			wantErr: true,
+		},
+		{
+			name: "model value is JSON-unescaped",
+			body: []byte(`{"model":"gpt-\u0034","messages":[]}`),
+			want: "gpt-4",
+		},
+		{
 			name: "escaped quote in model value",
 			body: []byte(`{"model":"unsloth/Qwen3.6-27B-MTP-GGUF:BF16","messages":[]}`),
 			want: "unsloth/Qwen3.6-27B-MTP-GGUF:BF16",
