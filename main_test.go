@@ -421,7 +421,7 @@ func TestServerStateMetricsEscapesServerID(t *testing.T) {
 	health := config.NewHealthTracker(nil, time.Hour, nil)
 	rl := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
 	servers := map[string]*domain.Server{
-		`bad"id`: {ID: `bad"id`},
+		`bad"id`:      {ID: `bad"id`},
 		"line\nbreak": {ID: "line\nbreak"},
 	}
 	out := serverStateMetrics(health, rl, servers, 0)

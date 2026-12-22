@@ -162,8 +162,8 @@ func mustFail(t *testing.T, body string) error {
 // it must refuse by default and be a reported drop under drop_params, never
 // vanish silently.
 func TestMessagesToChatNonTextSystemBlock(t *testing.T) {
-	in := `{"model":"m","max_tokens":1,"system":[{"type":"text","text":"be nice"},`+
-		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA"}}],`+
+	in := `{"model":"m","max_tokens":1,"system":[{"type":"text","text":"be nice"},` +
+		`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA"}}],` +
 		`"messages":[{"role":"user","content":"hi"}]}`
 	code, field, ok := fieldErr(mustFail(t, in), "")
 	if !ok || code != CodeField || field != "system" {
