@@ -163,6 +163,47 @@ func TestGUIEnableTogglesAreExplicit(t *testing.T) {
 	}
 }
 
+// A client-supplied X-Request-ID is stored in the metrics ring and rendered
+// into a title attribute: esc() does not escape quotes, so a crafted id
+// breaks out of the attribute into stored XSS. Attribute interpolations use
+// escAttr; inline handlers embed data in JS string literals, where
+// HTML-escaping is not JS-escaping (&#39; decodes back to a quote before the
+// script runs), so they use escJS.
+func TestGUIEscapesUntrustedAttributeAndJSContexts(t *testing.T) {
+	src := guiSource(t)
+	if !strings.Contains(src, `title="request id: ${escAttr(r.request_id`) {
+		t.Error("request id is rendered into a title attribute with esc() - a client-supplied id can break out of it")
+	}
+	if !strings.Contains(src, "function escJS(") {
+		t.Fatal("no escJS helper for inline-handler string literals")
+	}
+	for _, want := range []string{
+		`onclick="editServer('${escJS(s.id)}')"`,
+		`onclick="deleteServer('${escJS(s.id)}')"`,
+		`onclick="toggleTraceEntry(this,'${escJS(e.id)}')"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("inline handler embeds data with HTML-only escaping: missing %s", want)
+		}
+	}
+}
+
+// A config-declared protocol path outside the four checkbox controls (a root
+// /messages, say) must survive a GUI save, or the declaration silently
+// changes conversion behavior.
+func TestGUIServerProtocolsKeepUnmanagedPaths(t *testing.T) {
+	save := funcBody(t, guiSource(t), "function getServerProtocols()")
+	if !strings.Contains(save, "if (!known.has(p.path))") {
+		t.Error("getServerProtocols drops config-declared paths outside the checkbox list")
+	}
+}
+
+func TestGUITokenKeyIsPlain(t *testing.T) {
+	if !strings.Contains(guiSource(t), "const TOKEN_KEY = 'llm-admin-token'") {
+		t.Error("TOKEN_KEY is not the plain storage key")
+	}
+}
+
 func TestGUIShowsConversion(t *testing.T) {
 	src := guiSource(t)
 	i := strings.Index(src, "r.convert_notes")
@@ -222,7 +263,7 @@ func TestGUIShowsRequestID(t *testing.T) {
 	if i < 0 {
 		t.Fatal("a recent request carries no request id, so a client cannot quote one")
 	}
-	if !strings.Contains(src[i:i+120], "esc(r.request_id") {
+	if !strings.Contains(src[i:i+120], "escAttr(r.request_id") {
 		t.Errorf("the request id is not rendered/escaped: %s", src[i:i+120])
 	}
 }

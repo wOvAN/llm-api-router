@@ -309,7 +309,7 @@ const API = '/admin/api';
 // here so the token stays out of the twenty call sites: every /admin/api request
 // carries it, and the first 401 of a session asks for it once and retries — that
 // is how a fresh browser bootstraps, because the page itself is never gated.
-const TOKEN_KEY = 'llm-a…oken';
+const TOKEN_KEY = 'llm-admin-token';
 const apiToken = () => localStorage.getItem(TOKEN_KEY) || '';
 const rawFetch = window.fetch.bind(window);
 window.fetch = async (url, opts = {}) => {
@@ -527,8 +527,8 @@ async function loadServers() {
       <td>${health}</td>
       <td>${key}</td>
       <td class="actions">
-        <button onclick="editServer('${esc(s.id)}')">Edit</button>
-        <button class="danger" onclick="deleteServer('${esc(s.id)}')">Delete</button>
+        <button onclick="editServer('${escJS(s.id)}')">Edit</button>
+        <button class="danger" onclick="deleteServer('${escJS(s.id)}')">Delete</button>
       </td>
     </tr>`;
   }).join('');
@@ -677,7 +677,7 @@ async function loadProfiles(then, selectID) {
   const profiles = data.profiles || [];
   const prev = sel.value;
   sel.innerHTML = profiles.map(p =>
-    `<option value="${esc(p.id)}">${esc(p.name)}${p.id === data.active_profile_id ? ' (active)' : ''}</option>`
+    `<option value="${escAttr(p.id)}">${esc(p.name)}${p.id === data.active_profile_id ? ' (active)' : ''}</option>`
   ).join('');
   // Keep the profile being viewed; fall back to the active one.
   const want = selectID
@@ -803,7 +803,7 @@ async function loadRules() {
 async function populateServerDropdown() {
   const res = await fetch(API + '/servers');
   const servers = await res.json();
-  const opts = servers.map(s => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.id)})</option>`).join('');
+  const opts = servers.map(s => `<option value="${escAttr(s.id)}">${esc(s.name)} (${esc(s.id)})</option>`).join('');
   document.getElementById('rule-server').innerHTML = opts;
   document.getElementById('jev-server').innerHTML = opts;
 }
@@ -826,8 +826,8 @@ async function fillModelSelect(serverId, sel, inp, placeholder) {
     const loaded = models.filter(m => m.loaded).sort((a,b) => a.id.localeCompare(b.id));
     const others = models.filter(m => !m.loaded).sort((a,b) => a.id.localeCompare(b.id));
     sel.innerHTML = `<option value="">${placeholder}</option><option value="__type__">✏️ type it manually</option>`
-      + loaded.map(m => `<option value="${esc(m.id)}" title="Loaded" style="color:#3fb950">● ${esc(m.id)}</option>`).join('')
-      + others.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+      + loaded.map(m => `<option value="${escAttr(m.id)}" title="Loaded" style="color:#3fb950">● ${esc(m.id)}</option>`).join('')
+      + others.map(m => `<option value="${escAttr(m.id)}">${esc(m.id)}</option>`).join('');
     // Restore the previous selection if it's still in the refreshed list.
     if (prev && prev !== '__type__') {
       for (const opt of sel.options) {
@@ -1113,11 +1113,17 @@ function getServerProtocols() {
   const declared = {};
   ((editingServer && editingServer.protocols) || []).forEach(p => { declared[p.path] = p.state === true; });
   const out = [];
-  [['/v1/chat/completions', 'server-proto-chat'], ['/v1/messages', 'server-proto-messages'],
-   ['/v1/responses', 'server-proto-responses'], ['/v1/completions', 'server-proto-completions']]
-    .forEach(pair => {
-      if (document.getElementById(pair[1]).checked) out.push({path: pair[0], state: declared[pair[0]] === true});
-    });
+  const pairs = [['/v1/chat/completions', 'server-proto-chat'], ['/v1/messages', 'server-proto-messages'],
+   ['/v1/responses', 'server-proto-responses'], ['/v1/completions', 'server-proto-completions']];
+  const known = new Set(pairs.map(p => p[0]));
+  pairs.forEach(pair => {
+    if (document.getElementById(pair[1]).checked) out.push({path: pair[0], state: declared[pair[0]] === true});
+  });
+  // Paths outside the checkbox list (a root /messages, say) have no control:
+  // carry them over, or a save silently undeclares them.
+  ((editingServer && editingServer.protocols) || []).forEach(p => {
+    if (!known.has(p.path)) out.push({path: p.path, state: p.state === true});
+  });
   return out;
 }
 function setServerProtocols(protocols) {
@@ -1130,6 +1136,11 @@ function setServerProtocols(protocols) {
 }
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 function escAttr(s) { return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+// For values embedded in a JS string literal inside a double-quoted attribute:
+// the attribute is entity-decoded before the script runs, so escAttr's &#39;
+// would come back as a bare quote and end the literal. Escape backslash first,
+// then the quote as \', which survives attribute parsing unchanged.
+function escJS(s) { return esc(s).replace(/\\/g, '\\\\').replace(/"/g, '&quot;').replace(/'/g, "\\'"); }
 
 // --- Fallbacks ---
 let fallbackCounter = 0;
@@ -1142,7 +1153,7 @@ async function addFallbackRow(serverId, targetModel = '', priority = 0, enabled 
   row.className = 'fallback-row';
   const sel = document.createElement('select');
   sel.style.cssText = 'flex:1 1 220px;min-width:180px;';
-  sel.innerHTML = servers.map(s => `<option value="${esc(s.id)}" ${s.id === serverId ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`).join('');
+  sel.innerHTML = servers.map(s => `<option value="${escAttr(s.id)}" ${s.id === serverId ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`).join('');
   const modelWrap = document.createElement('div');
   modelWrap.style.cssText = 'flex:2 1 200px;min-width:160px;';
   const modelSel = document.createElement('select');
@@ -1312,7 +1323,7 @@ function addJevRow(serverId, targetModel = '', description = '', tier = 0, enabl
   const sel = document.createElement('select');
   sel.className = 'jev-server';
   sel.style.cssText = 'flex:1 1 180px;min-width:150px;';
-  sel.innerHTML = servers.map(s => `<option value="${esc(s.id)}" ${s.id === serverId ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`).join('');
+  sel.innerHTML = servers.map(s => `<option value="${escAttr(s.id)}" ${s.id === serverId ? 'selected' : ''}>${esc(s.name)} (${esc(s.id)})</option>`).join('');
   // Target model: select fed from the server's /models + manual input (empty = server id).
   const modelWrap = document.createElement('div');
   modelWrap.style.cssText = 'flex:1 1 140px;min-width:120px;';
@@ -1732,7 +1743,7 @@ async function loadMetrics() {
       <td>${size}</td>
       <td>${fallback}</td>
       <td>${jevCell}</td>
-      <td style="font-family:monospace;font-size:0.85rem;" title="request id: ${esc(r.request_id || '-')}">${esc(r.client_ip || '-')}</td>
+      <td style="font-family:monospace;font-size:0.85rem;" title="request id: ${escAttr(r.request_id || '-')}">${esc(r.client_ip || '-')}</td>
     </tr>`;
   }).join('');
 }
@@ -1849,7 +1860,7 @@ async function loadTrace() {
         ? detail.nextElementSibling : detail;
       continue;
     }
-    tpl.innerHTML = `<tr data-id="${escAttr(e.id)}" style="cursor:pointer;" onclick="toggleTraceEntry(this,'${escAttr(e.id)}')"></tr>` +
+    tpl.innerHTML = `<tr data-id="${escAttr(e.id)}" style="cursor:pointer;" onclick="toggleTraceEntry(this,'${escJS(e.id)}')"></tr>` +
       `<tr class="trace-detail" data-id="${escAttr(e.id)}" style="display:none;"><td colspan="13" class="empty">Loading…</td></tr>`;
     const [row, detail] = [...tpl.content.children];
     const cells = traceCells(e);
