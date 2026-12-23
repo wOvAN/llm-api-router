@@ -83,6 +83,7 @@ func forEachDataLine(body []byte, fn func(jsonData []byte) bool) {
 func extractUsageFromStream(body []byte) ProxyMetrics {
 	var (
 		uc          usageCounts
+		total       int64
 		timings     map[string]any
 		vllmMetrics map[string]any
 		tensorfold  map[string]any
@@ -123,6 +124,9 @@ func extractUsageFromStream(body []byte) ProxyMetrics {
 			}
 			if c.reasoning > 0 {
 				uc.reasoning = c.reasoning
+			}
+			if t := intToFloat64(usage["total_tokens"]); t > 0 {
+				total = int64(t)
 			}
 			hasAny = true
 		}
@@ -171,7 +175,7 @@ func extractUsageFromStream(body []byte) ProxyMetrics {
 
 	// SGLang never emits meta_info in stream chunks (return_meta_info requires
 	// stream=false), so the stream path has no SGLang timing source.
-	return buildMetricsFromData(uc, 0, nativeTimings{
+	return buildMetricsFromData(uc, total, nativeTimings{
 		llama:       timings,
 		vllm:        vllmMetrics,
 		tensorfold:  tensorfold,
@@ -376,6 +380,12 @@ func (n nativeTimings) empty() bool {
 // object.
 func buildMetricsFromData(uc usageCounts, totalTokens int64, native nativeTimings) ProxyMetrics {
 	timings, vllmMetrics, sglangMeta, audioTiming := native.llama, native.vllm, native.sglang, native.audio
+	// A backend that reports prompt/completion tokens but no total (llama.cpp's
+	// Anthropic spelling among them) still costs real tokens: the quota tracker
+	// charges pm.TotalTokens, so a missing total falls back to the sum.
+	if totalTokens <= 0 {
+		totalTokens = int64(uc.input + uc.output)
+	}
 	pm := ProxyMetrics{
 		PromptTokens:        uc.input,
 		CompletionTokens:    uc.output,

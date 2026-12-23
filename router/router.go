@@ -627,14 +627,6 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		// Skip quota-exceeded servers (TPM/RPM at limit; except the last attempt)
-		if r.quota != nil && !r.quota.Allow(srv.ID) && i < len(attempts)-1 {
-			tokens, reqs := r.quota.Usage(srv.ID)
-			log.Warnf("[%s] model=%q — skipping quota-exceeded server %s (tpm=%d rpm=%d, attempt %d/%d)",
-				req.URL.Path, model, srv.Name, tokens, reqs, i+1, len(attempts))
-			continue
-		}
-
 		// The dialect decision is per attempt: a fallback server and a jev
 		// candidate each declare their own capability, and a per-request header
 		// outranks the config.
@@ -723,6 +715,28 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 				log.Warnf("[%s] model=%q — skipping TPM-reserved server %s (attempt %d/%d)",
 					req.URL.Path, model, srv.Name, i+1, len(attempts))
 				continue
+			}
+		}
+
+		// Skip quota-exceeded servers (TPM/RPM at limit; except the last attempt).
+		// Admission sits after the dialect plan, the rewrite, the conversion and
+		// the TPM reservation on purpose: refusal and rewrite failures are local
+		// decisions, and a request nothing was sent for must not burn an RPM slot.
+		// Allow reserves the slot atomically with the check; a denied last attempt
+		// is sent anyway and records its slot unconditionally here.
+		if r.quota != nil {
+			admitted := r.quota.Allow(srv.ID)
+			if !admitted && i < len(attempts)-1 {
+				// The TPM reservation taken above goes back too: nothing was sent,
+				// and Complete is the only release the tracker has.
+				r.quota.Complete(srv.ID, reservedTokens, 0)
+				tokens, reqs := r.quota.Usage(srv.ID)
+				log.Warnf("[%s] model=%q — skipping quota-exceeded server %s (tpm=%d rpm=%d, attempt %d/%d)",
+					req.URL.Path, model, srv.Name, tokens, reqs, i+1, len(attempts))
+				continue
+			}
+			if !admitted {
+				r.quota.RecordRequest(srv.ID)
 			}
 		}
 
@@ -828,6 +842,11 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 		// settings.routing.max_fallbacks is a bound on the chain this request walks.
 		contacted++
 		for retry := 0; ; retry++ {
+			// The admission check above covered the first upstream call; every
+			// retry is another call the provider sees and costs another RPM slot.
+			if retry > 0 && r.quota != nil {
+				r.quota.RecordRequest(srv.ID)
+			}
 			// The upstream client consumes req.Body on each attempt; rebuild it
 			// so a retry sends a fresh body. GetBody travels with it: net/http
 			// replays a POST it failed to write on a stale pooled connection only

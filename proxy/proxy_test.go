@@ -602,8 +602,8 @@ func TestExtractUsageFromStream(t *testing.T) {
 		if pm.CompletionTokens != 20 {
 			t.Errorf("CompletionTokens = %d, want 20", pm.CompletionTokens)
 		}
-		if pm.TotalTokens != 0 {
-			t.Errorf("TotalTokens = %d, want 0 (streaming doesn't compute total)", pm.TotalTokens)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (the stream's own total_tokens)", pm.TotalTokens)
 		}
 	})
 
@@ -2609,4 +2609,30 @@ func TestStreamProxyForwardsNonRetryableStatuses(t *testing.T) {
 		}
 		backend.Close()
 	}
+}
+
+func TestExtractUsageTotalTokensFallback(t *testing.T) {
+	t.Run("stream reports the backend's total_tokens", func(t *testing.T) {
+		body := []byte("data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n")
+		pm := extractUsageFromStream(body)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (the stream's own total_tokens)", pm.TotalTokens)
+		}
+	})
+	t.Run("stream without total_tokens sums prompt and completion", func(t *testing.T) {
+		// Several backends (llama.cpp Anthropic spelling among them) report
+		// input/output tokens and no total. The quota tracker charges
+		// pm.TotalTokens, so a zero here means free generations.
+		body := []byte("data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n")
+		pm := extractUsageFromStream(body)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (prompt + completion)", pm.TotalTokens)
+		}
+	})
+	t.Run("JSON without total_tokens sums input and output", func(t *testing.T) {
+		pm := extractUsageFromJSON([]byte(`{"usage":{"input_tokens":7,"output_tokens":5},"choices":[]}`))
+		if pm.TotalTokens != 12 {
+			t.Errorf("TotalTokens = %d, want 12 (input + output)", pm.TotalTokens)
+		}
+	})
 }
