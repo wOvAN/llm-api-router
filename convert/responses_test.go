@@ -404,6 +404,45 @@ func TestResponsesToChatIdentityFields(t *testing.T) {
 	}
 }
 
+func TestResponsesToChatNullableOptionalFields(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		field      string
+		wantAbsent string
+	}{
+		{"tool choice null", `"tool_choice":null`, "tool_choice"},
+		{"text null", `"text":null`, "response_format"},
+		{"text format null", `"text":{"format":null}`, "response_format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, notes, err := ResponsesToChat([]byte(
+				`{"model":"m","input":"x",`+tc.field+`}`), Options{})
+			if err != nil {
+				t.Fatalf("a null optional field must not refuse: %v", err)
+			}
+			if len(notes) != 0 {
+				t.Fatalf("an absent optional field must not be reported as dropped: %v", notes)
+			}
+			if _, ok := decodeMap(t, out)[tc.wantAbsent]; ok {
+				t.Fatalf("%s must be omitted from the chat request: %s", tc.wantAbsent, out)
+			}
+		})
+	}
+
+	t.Run("null tool parameters", func(t *testing.T) {
+		out, notes, err := ResponsesToChat([]byte(
+			`{"model":"m","input":"x","tools":[{"type":"function","name":"f","parameters":null}]}`), Options{})
+		if err != nil || len(notes) != 0 {
+			t.Fatalf("null parameters must be optional: %v %v", err, notes)
+		}
+		tools, _ := decodeMap(t, out)["tools"].([]any)
+		fn, _ := tools[0].(map[string]any)["function"].(map[string]any)
+		if _, ok := fn["parameters"]; ok {
+			t.Fatalf("null parameters must be omitted: %+v", fn)
+		}
+	})
+}
+
 func TestResponsesToChatRefusesGarbage(t *testing.T) {
 	if _, _, err := ResponsesToChat([]byte(`{`), Options{}); err == nil {
 		t.Fatal("a body that is not JSON must refuse")

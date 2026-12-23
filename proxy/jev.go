@@ -76,7 +76,7 @@ func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, image
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return nil, fmt.Errorf("build jev request: %w", err)
+		return nil, fmt.Errorf("build jev request: %w", SanitizeError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -89,17 +89,17 @@ func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, image
 	if err != nil {
 		return nil, fmt.Errorf("jev transport: %w", err)
 	}
-	client := &http.Client{Transport: transport, Timeout: timeout}
+	client := &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: NoRedirect}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("jev request: %w", err)
+		return nil, fmt.Errorf("jev request: %w", SanitizeError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, jevMaxResponse))
 	if err != nil {
-		return nil, fmt.Errorf("read jev response: %w", err)
+		return nil, fmt.Errorf("read jev response: %w", SanitizeError(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("jev endpoint %d: %s", resp.StatusCode, truncateBytes(body, 240))

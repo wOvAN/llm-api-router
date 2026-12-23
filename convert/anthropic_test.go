@@ -438,6 +438,46 @@ func TestMessagesToChatImageSourceURL(t *testing.T) {
 // parameters is a schema vLLM rejects), an untyped content block refuses under a
 // non-empty field name, and a message with no content key converts like
 // content:"" (not an "invalid content" refusal for a key that was never sent).
+func TestMessagesToChatNullableOptionalFields(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		field      string
+		wantAbsent string
+	}{
+		{"thinking null", `"thinking":null`, "thinking"},
+		{"thinking disabled", `"thinking":{"type":"disabled"}`, "thinking"},
+		{"output format null", `"output_format":null`, "response_format"},
+		{"tool choice null", `"tool_choice":null`, "tool_choice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, notes, err := MessagesToChat([]byte(
+				`{"model":"m","max_tokens":1,"messages":[],`+tc.field+`}`), Options{})
+			if err != nil {
+				t.Fatalf("a null or disabled optional field must not refuse: %v", err)
+			}
+			if len(notes) != 0 {
+				t.Fatalf("an absent optional field must not be reported as dropped: %v", notes)
+			}
+			if _, ok := decode(t, out)[tc.wantAbsent]; ok {
+				t.Fatalf("%s must be omitted from the chat request: %s", tc.wantAbsent, out)
+			}
+		})
+	}
+
+	t.Run("null tool schema", func(t *testing.T) {
+		out, notes, err := MessagesToChat([]byte(
+			`{"model":"m","max_tokens":1,"messages":[],"tools":[{"name":"f","input_schema":null}]}`), Options{})
+		if err != nil || len(notes) != 0 {
+			t.Fatalf("null input_schema must be optional: %v %v", err, notes)
+		}
+		tools, _ := decode(t, out)["tools"].([]any)
+		fn, _ := tools[0].(map[string]any)["function"].(map[string]any)
+		if _, ok := fn["parameters"]; ok {
+			t.Fatalf("null input_schema must omit parameters: %+v", fn)
+		}
+	})
+}
+
 func TestMessagesToChatSmallFields(t *testing.T) {
 	out, notes, err := MessagesToChat([]byte(
 		`{"model":"m","max_tokens":1,"messages":[],"tools":[{"name":"f","description":"d"}]}`), Options{})

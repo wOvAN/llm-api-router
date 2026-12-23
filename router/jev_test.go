@@ -138,6 +138,25 @@ func TestJevAttempts(t *testing.T) {
 	}
 }
 
+func TestJevTierIndexUsesNearestAboveBeforeBelow(t *testing.T) {
+	pool := []domain.JevCandidate{{Tier: 0}, {Tier: 2}, {Tier: 4}}
+	for _, tt := range []struct {
+		name string
+		tier int
+		want int
+	}{
+		{name: "exact tier", tier: 2, want: 1},
+		{name: "nearest above", tier: 1, want: 1},
+		{name: "nearest below when no tier is above", tier: 5, want: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jevTierIndex(pool, tt.tier); got != tt.want {
+				t.Errorf("jevTierIndex(%d) = %d, want %d", tt.tier, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestJevAttemptsDecisionUnavailable(t *testing.T) {
 	r, store, _ := jevTestRouter(t)
 	calls := 0
@@ -317,6 +336,13 @@ func TestJevState(t *testing.T) {
 	text, _ = jevRequestText([]byte(`{"model":"auto","messages":[{"role":"user","content":[{"type":"tool_result","content":"out"}]}]}`))
 	if text != "" {
 		t.Errorf("text = %q, want empty", text)
+	}
+}
+
+func TestJevTruncateCountsRunes(t *testing.T) {
+	got := jevTruncate(strings.Repeat("é", 6), 5)
+	if want := strings.Repeat("é", 5); got != want {
+		t.Fatalf("jevTruncate = %q, want %q (five characters, not five bytes)", got, want)
 	}
 }
 
@@ -542,6 +568,29 @@ func TestHandleJevSecurityBlock(t *testing.T) {
 	recent := ms.Recent()
 	if len(recent) != 1 || recent[0].JevReason != "blocked" || recent[0].StatusCode != 400 {
 		t.Errorf("metric = %+v, want one blocked 400", recent)
+	}
+}
+
+func TestJevAttemptsSecurityOnlyHighNoulBlocks(t *testing.T) {
+	r, store, _ := jevTestRouter(t)
+	calls := 0
+	decision := jevDecision(t, `{"answers":{"security":{"type":"noul","noul":0.99}}}`, &calls)
+	addJevServers(t, store, decision.URL)
+	rule := jevRule(decision.URL, 0.3, 1)
+	rule.Jev.Security = true
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`))
+	attempts, out := r.jevAttempts(req, rule,
+		[]byte(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`), "auto")
+	if out.Reason != "blocked" {
+		t.Errorf("reason = %q, want blocked for a security-only high Noul answer", out.Reason)
+	}
+	if attempts != nil {
+		t.Errorf("blocked decision produced attempts: %v", attemptIDs(attempts))
+	}
+	if calls != 1 {
+		t.Errorf("decision calls = %d, want 1", calls)
 	}
 }
 

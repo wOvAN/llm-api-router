@@ -50,7 +50,7 @@ func NewWebhookAlerter(s domain.AlertSettings) Alerter {
 	if s.Webhook == "" {
 		return nil
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: proxy.NoRedirect}
 	if s.Proxy != "" {
 		// The URL is never logged: a proxy URL carries credentials as routinely
 		// as a webhook URL carries a channel token.
@@ -87,12 +87,10 @@ func (a *webhookAlerter) Notify(event string) {
 	go func() {
 		resp, err := a.client.Post(a.url, "application/json", bytes.NewReader(body))
 		if err != nil {
-			// An alerting path must not touch the request path, so this is
-			// fire-and-forget — which is exactly why the failure has to reach the
-			// log: an operator who typo'd the webhook URL is otherwise silently
-			// alertless. The dedup window bounds the noise to one line per event
-			// per minute.
-			log.Warnf("[alerts] %s — the alert was lost (%v)", event, err)
+			// The error text can contain the webhook URL, including query tokens,
+			// so log only its type. The event and failure still tell the operator
+			// that delivery was lost without copying a secret into the log.
+			log.Warnf("[alerts] %s - the alert was lost (%T)", event, err)
 			return
 		}
 		_ = resp.Body.Close()

@@ -218,7 +218,11 @@ func (c *chatToMessages) handle(frame []byte) [][]byte {
 		c.inputTok = u.PromptTokens - u.PromptDetails.CachedTokens
 		c.outputToks = u.CompletionTokens
 	}
-	for _, ch := range chunk.Choices {
+	if len(chunk.Choices) > 1 {
+		c.note("choices=dropped:" + strconv.Itoa(len(chunk.Choices)-1))
+	}
+	if len(chunk.Choices) > 0 {
+		ch := chunk.Choices[0]
 		if u := ch.Usage; u != nil {
 			c.inputTok = u.PromptTokens - u.PromptDetails.CachedTokens
 			c.outputToks = u.CompletionTokens
@@ -235,8 +239,8 @@ func (c *chatToMessages) handle(frame []byte) [][]byte {
 		for _, tc := range ch.Delta.ToolCalls {
 			frames = append(frames, c.tool(tc.Index, tc)...)
 		}
-		if ch.FinishReason != "" {
-			frames = append(frames, c.finish(ch.FinishReason)...)
+		if fr, _ := ch.FinishReason.(string); fr != "" {
+			frames = append(frames, c.finish(fr)...)
 		}
 	}
 	// A chunk that carried nothing (a role-only delta, a bare usage chunk) opened no
@@ -285,22 +289,24 @@ func reframe(frame []byte) [][]byte {
 	return [][]byte{append(append([]byte{}, bytes.TrimRight(frame, "\r\n")...), '\n', '\n')}
 }
 
-// isChunkShape reports whether a JSON object carries anything a Chat Completions
-// chunk carries. An object with none of these keys is not a chunk, and the
-// branches around this one decide what it is instead.
+// isChunkShape reports whether a JSON object is a Chat Completions chunk. The
+// choices array is the discriminator: metadata alone does not make a foreign
+// object a chunk, and an empty array is the valid usage-only shape.
 func isChunkShape(o map[string]json.RawMessage) bool {
-	for _, k := range [...]string{"choices", "id", "model", "usage"} {
-		if _, ok := o[k]; ok {
-			return true
-		}
+	raw, ok := o["choices"]
+	if !ok {
+		return false
 	}
-	return false
+	var choices []json.RawMessage
+	return json.Unmarshal(raw, &choices) == nil && choices != nil
 }
 
 type cStreamChoice struct {
-	Delta        cStreamDelta `json:"delta"`
-	FinishReason string       `json:"finish_reason"`
-	Usage        *cUsage      `json:"usage"`
+	Delta cStreamDelta `json:"delta"`
+	// Some backends put a non-string value on the last content delta. Decode it
+	// generically and ignore it; FinishFrames supplies the normal close.
+	FinishReason any     `json:"finish_reason"`
+	Usage        *cUsage `json:"usage"`
 }
 
 // cStreamDelta is a Chat Completions stream delta with its prose left RAW: a

@@ -35,6 +35,73 @@ func TestChatToMessagesStreamFinishReasonError(t *testing.T) {
 	}
 }
 
+func TestChatStreamsTolerateNonStringFinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		newStream func() Stream
+		want      string
+		reject    string
+	}{
+		{"messages", func() Stream { return NewChatToMessages() }, `"stop_reason":"end_turn"`, "event: error"},
+		{"responses", func() Stream { return NewChatToResponses() }, `"type":"response.completed"`, "response.failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, finishReason := range []string{`["stop"]`, `{"reason":"stop"}`} {
+				out := emit(tc.newStream(),
+					`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":`+finishReason+`}]}`,
+					`[DONE]`)
+				if !strings.Contains(out, tc.want) || strings.Contains(out, tc.reject) || !strings.Contains(out, `"ok"`) {
+					t.Fatalf("finish_reason %s produced wrong stream:\n%s", finishReason, out)
+				}
+			}
+		})
+	}
+}
+
+func TestChatStreamsUseOnlyFirstChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		newStream func() Stream
+	}{
+		{"messages", func() Stream { return NewChatToMessages() }},
+		{"responses", func() Stream { return NewChatToResponses() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.newStream()
+			out := emit(s, `{"choices":[`+
+				`{"index":0,"delta":{"content":"first"}},`+
+				`{"index":1,"delta":{"content":"second"}}]}`)
+			if !strings.Contains(out, "first") || strings.Contains(out, "second") {
+				t.Fatalf("stream must use only choices[0]:\n%s", out)
+			}
+			if !slices.Contains(s.Notes(), "choices=dropped:1") {
+				t.Fatalf("notes = %v, want choices=dropped:1", s.Notes())
+			}
+		})
+	}
+}
+
+func TestChatStreamsRejectForeignObjectsWithoutChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		newStream func() Stream
+	}{
+		{"messages", func() Stream { return NewChatToMessages() }},
+		{"responses", func() Stream { return NewChatToResponses() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.newStream()
+			frames := s.WriteFrame([]byte("data: {\"id\":\"foreign\",\"model\":\"m\",\"foo\":\"bar\"}\n\n"))
+			if len(frames) != 1 || !strings.Contains(string(frames[0]), "event: error") {
+				t.Fatalf("foreign object was not rejected: %q", frames)
+			}
+			if !slices.Contains(s.Notes(), "frame=untranslated") {
+				t.Fatalf("notes = %v, want frame=untranslated", s.Notes())
+			}
+		})
+	}
+}
+
 func TestChatToMessagesStreamText(t *testing.T) {
 	out := emit(NewChatToMessages(),
 		`{"id":"c1","model":"claude","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}`,

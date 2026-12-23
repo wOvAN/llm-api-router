@@ -4,9 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"llm-api-router/domain"
+	"llm-api-router/pkg/log"
 )
 
 func TestCapabilitiesCacheVision(t *testing.T) {
@@ -57,6 +59,34 @@ func TestCapabilitiesCacheVLLModalities(t *testing.T) {
 	}
 }
 
+func TestCapabilitiesProbeDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T) {
+	redirected := make(chan http.Header, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	srv := &domain.Server{ID: "s1", Name: "s1", URL: backend.URL, APIKey: "secret",
+		APITypes: []domain.APIType{domain.APITypeOpenAI}}
+	got := probeServerCapabilities(context.Background(), srv)
+	if len(got.vision) != 0 {
+		t.Errorf("capabilities = %v, want no response from the redirect target", got.vision)
+	}
+	select {
+	case h := <-redirected:
+		t.Errorf("cross-origin redirect followed; x-api-key=%q", h.Get("x-api-key"))
+	default:
+	}
+}
+
 func TestCapabilitiesCacheNegativeCachesFailure(t *testing.T) {
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -76,6 +106,31 @@ func TestCapabilitiesCacheNegativeCachesFailure(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("probe calls = %d, want 1 (negative cache)", calls)
+	}
+}
+
+func TestCapabilitiesProbeErrorLogRedactsURLCredentials(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	rawURL := dead.URL
+	dead.Close()
+	rawURL = strings.Replace(rawURL, "http://", "http://usersecret:passwordsecret@", 1) + "/v1?token=querysecret"
+
+	var logs lockedLogBuffer
+	prev := log.Default()
+	log.SetDefault(log.New(&logs, log.LevelDebug))
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	srv := &domain.Server{ID: "s1", Name: "s1", URL: rawURL, APITypes: []domain.APIType{domain.APITypeOpenAI}}
+	probeServerCapabilities(context.Background(), srv)
+
+	out := logs.String()
+	if !strings.Contains(out, "probe failed") {
+		t.Fatalf("the failed capability probe was not logged: %s", out)
+	}
+	for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("capability probe log exposes URL credential %q: %s", secret, out)
+		}
 	}
 }
 
@@ -168,6 +223,19 @@ func TestCapabilitiesCacheContextWindow(t *testing.T) {
 }
 
 // The health probe feeds the same cache from the listing it already fetched.
+func TestCapabilitiesObserveIgnoresNonModelBody(t *testing.T) {
+	c := NewCapabilitiesCache()
+	c.Observe("s1", []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	for _, body := range []string{"ready", `{"error":"not ready"}`, `{}`, `{"data":null}`} {
+		c.Observe("s1", []byte(body))
+	}
+
+	server := &domain.Server{ID: "s1", Name: "s1", URL: "http://127.0.0.1:1"}
+	if vision, known := c.Vision(context.Background(), server, "chat"); !known || !vision {
+		t.Errorf("Vision(chat) = %v,%v, want the valid listing to survive", vision, known)
+	}
+}
+
 func TestCapabilitiesCacheContextWindowFromObserve(t *testing.T) {
 	c := NewCapabilitiesCache()
 	c.Observe("s1", []byte(`{"data":[{"id":"chat","context_length":8192}]}`))

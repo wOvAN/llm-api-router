@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"llm-api-router/pkg/log"
 	"llm-api-router/trace"
 )
 
@@ -1619,6 +1621,39 @@ func TestSendMidStreamErrorKeepsTheTopologyOutOfTheClientFrame(t *testing.T) {
 	}
 }
 
+func TestMidStreamErrorsRedactURLCredentials(t *testing.T) {
+	cause := errors.New("dial failed")
+	raw := &url.Error{
+		Op:  "Get",
+		URL: "http://usersecret:passwordsecret@backend.example/v1?token=querysecret",
+		Err: cause,
+	}
+	var logs bytes.Buffer
+	prev := log.Default()
+	log.SetDefault(log.New(&logs, log.LevelError))
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	sendMidStreamError(httptest.NewRecorder(), raw, false)
+	mid := &MidStreamError{Err: raw, Written: 12}
+	for name, text := range map[string]string{"log": logs.String(), "error": mid.Error()} {
+		for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("mid-stream %s exposes URL credential %q: %s", name, secret, text)
+			}
+		}
+	}
+	var urlErr *url.Error
+	if !errors.As(mid, &urlErr) {
+		t.Fatalf("the mid-stream error chain was lost: %T %v", mid, mid)
+	}
+	if strings.Contains(urlErr.Error(), "querysecret") {
+		t.Errorf("the unwrapped mid-stream URL error still exposes credentials: %v", urlErr)
+	}
+	if !errors.Is(mid, cause) {
+		t.Error("sanitizing the mid-stream error lost its underlying cause")
+	}
+}
+
 func TestStreamProxyAnthropicRewrite(t *testing.T) {
 	// Full integration test: Anthropic API response should have model rewritten
 	backendModel := "unsloth/Qwen3.6-27B-MTP-GGUF:BF16"
@@ -1867,6 +1902,70 @@ func TestStreamProxy5xxJSONBodyIsBufferedForFailover(t *testing.T) {
 	}
 	if pm == nil || pm.ErrorBody == "" {
 		t.Errorf("the buffered body must reach metrics error_body: %+v", pm)
+	}
+}
+
+func TestStreamProxyBuffersCompleteRetryableErrorBody(t *testing.T) {
+	body := strings.Repeat("x", 5000)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	w := httptest.NewRecorder()
+	pm, err := StreamProxy(req.Context(), backend.URL, "key", req, w, "gpt-4", "gpt-4", nil, false, nil)
+
+	var bufErr *UpstreamResponseError
+	if !errors.As(err, &bufErr) {
+		t.Fatalf("expected *UpstreamResponseError, got err=%v pm=%+v", err, pm)
+	}
+	if got := bufErr.Body.String(); got != body {
+		t.Errorf("buffered body length = %d, want %d", len(got), len(body))
+	}
+	if pm == nil {
+		t.Fatal("metrics must be returned with the buffered failure")
+	}
+	if len(pm.ErrorBody) != 4096 {
+		t.Errorf("metrics error body length = %d, want the 4096-byte diagnostic cap", len(pm.ErrorBody))
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("client must see nothing yet, got %q", w.Body.String())
+	}
+}
+
+func TestStreamProxyDoesNotBufferPartialRetryableErrorBody(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 500 Internal Server Error\r\n" +
+			"Content-Length: 10000\r\nContent-Type: text/plain\r\n\r\nshort")
+		_ = rw.Flush()
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	w := httptest.NewRecorder()
+	pm, err := StreamProxy(req.Context(), backend.URL, "key", req, w, "gpt-4", "gpt-4", nil, false, nil)
+
+	var bufErr *UpstreamResponseError
+	if errors.As(err, &bufErr) {
+		t.Fatalf("a partial body was buffered as a complete backend answer: %v", bufErr)
+	}
+	if err == nil {
+		t.Fatal("expected a body read error")
+	}
+	if pm == nil || pm.StatusCode != http.StatusInternalServerError {
+		t.Errorf("metrics = %+v, want the backend's 500 status", pm)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("client must see nothing yet, got %q", w.Body.String())
 	}
 }
 
@@ -2147,6 +2246,38 @@ func TestStreamProxyClientKeyPassthroughWhenConfiguredEmpty(t *testing.T) {
 	}
 	if h.Get("Authorization") != "" {
 		t.Errorf("upstream Authorization = %q, want none", h.Get("Authorization"))
+	}
+}
+
+func TestStreamProxyDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T) {
+	redirected := make(chan http.Header, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("x-api-key", "client-key")
+	rec := httptest.NewRecorder()
+	rh := &RouterHeaders{Headers: map[string]string{"X-Tenant-Key": "tenant-key"}}
+	if _, err := StreamProxy(req.Context(), backend.URL, "backend-key", req, rec, "gpt-4", "gpt-4", rh, false, nil); err != nil {
+		t.Fatalf("StreamProxy: %v", err)
+	}
+	select {
+	case h := <-redirected:
+		t.Errorf("cross-origin redirect followed; x-api-key=%q X-Tenant-Key=%q", h.Get("x-api-key"), h.Get("X-Tenant-Key"))
+	default:
+	}
+	if rec.Code != http.StatusFound {
+		t.Errorf("status = %d, want the backend's 302 instead of a followed redirect", rec.Code)
 	}
 }
 
@@ -2736,6 +2867,7 @@ func TestTransportForErrorsDoNotLeakProxyCredentials(t *testing.T) {
 	for _, raw := range []string{
 		"http://user:secret@",
 		"socks4://user:secret@proxy.example:1080",
+		"socks4://user:secret@proxy.example:1080?token=anothersecret",
 	} {
 		_, err := TransportFor(raw, false, "")
 		if err == nil {
@@ -2744,6 +2876,39 @@ func TestTransportForErrorsDoNotLeakProxyCredentials(t *testing.T) {
 		if strings.Contains(err.Error(), "secret") {
 			t.Errorf("error for %q leaks the proxy password: %v", raw, err)
 		}
+	}
+}
+
+type failingRoundTripper struct{ err error }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func TestStreamProxyErrorRedactsURLCredentials(t *testing.T) {
+	oldClient := upstreamClient
+	upstreamClient = &http.Client{Transport: failingRoundTripper{err: errors.New("dial failed")}}
+	t.Cleanup(func() { upstreamClient = oldClient })
+
+	req := httptest.NewRequest(http.MethodPost,
+		"http://usersecret:passwordsecret@client.example/v1/chat/completions?token=querysecret",
+		strings.NewReader(`{"model":"m"}`))
+	_, err := StreamProxy(context.Background(), "http://backend.example", "", req,
+		httptest.NewRecorder(), "m", "m", nil, false, nil)
+	if err == nil {
+		t.Fatal("the failing transport must return an error")
+	}
+	for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("upstream error exposes URL credential %q: %v", secret, err)
+		}
+	}
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("the HTTP error chain was lost: %T %v", err, err)
+	}
+	if strings.Contains(urlErr.Error(), "querysecret") {
+		t.Errorf("the unwrapped URL error still exposes credentials: %v", urlErr)
 	}
 }
 
@@ -2797,6 +2962,47 @@ func TestLoopDetectorNeverWritesHeaderTwice(t *testing.T) {
 			t.Errorf("WriteHeader calls = %v, want a single 500 (nothing was sent before detection)", w.statuses)
 		}
 	})
+}
+
+func TestMetricsWriterForwardsWholeLargeChunk(t *testing.T) {
+	rec := httptest.NewRecorder()
+	mw := newMetricsWriter(rec, time.Now())
+	defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+	body := bytes.Repeat([]byte("x"), maxBufferedBodyBytes+100)
+
+	n, err := mw.Write(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(body) {
+		t.Fatalf("Write returned %d, want %d", n, len(body))
+	}
+	if !bytes.Equal(rec.Body.Bytes(), body) {
+		t.Fatalf("forwarded body length = %d, want %d", rec.Body.Len(), len(body))
+	}
+}
+
+func TestMetricsWriterErrorBodyKeepsResponsePrefix(t *testing.T) {
+	rec := httptest.NewRecorder()
+	mw := newMetricsWriter(rec, time.Now())
+	defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+	mw.WriteHeader(http.StatusInternalServerError)
+
+	chunks := [][]byte{
+		bytes.Repeat([]byte("a"), 200*1024),
+		bytes.Repeat([]byte("b"), 100*1024),
+		bytes.Repeat([]byte("c"), 100*1024),
+		bytes.Repeat([]byte("d"), 100*1024),
+	}
+	for _, chunk := range chunks {
+		if _, err := mw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pm := mw.metrics()
+	if want := strings.Repeat("a", 4096); pm.ErrorBody != want {
+		t.Fatalf("error body starts with %q, want the response prefix %q", pm.ErrorBody[:min(32, len(pm.ErrorBody))], want[:32])
+	}
 }
 
 func TestMetricsWriterKeepsTailWindow(t *testing.T) {

@@ -128,7 +128,10 @@ func (c *CapabilitiesCache) Observe(serverID string, body []byte) {
 	if c == nil || serverID == "" {
 		return
 	}
-	caps := parseCapabilities(body)
+	caps, ok := parseCapabilities(body)
+	if !ok {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	caps.fetched = time.Now()
@@ -145,7 +148,7 @@ func probeServerCapabilities(ctx context.Context, srv *domain.Server) serverCapa
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, ModelsURL(srv), nil)
 	if err != nil {
-		log.Debugf("[capabilities] %s: build probe request: %v", srv.Name, err)
+		log.Debugf("[capabilities] %s: build probe request: %v", srv.Name, proxy.SanitizeError(err))
 		return out
 	}
 	if srv.APIKey != "" {
@@ -155,18 +158,18 @@ func probeServerCapabilities(ctx context.Context, srv *domain.Server) serverCapa
 
 	transport, err := proxy.TransportFor(srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert)
 	if err != nil {
-		log.Debugf("[capabilities] %s: probe transport: %v", srv.Name, err)
+		log.Debugf("[capabilities] %s: probe transport: %v", srv.Name, proxy.SanitizeError(err))
 		return out
 	}
 
-	resp, err := (&http.Client{Transport: transport}).Do(req)
+	resp, err := (&http.Client{Transport: transport, CheckRedirect: proxy.NoRedirect}).Do(req)
 	if err != nil {
-		log.Debugf("[capabilities] %s: probe failed: %v", srv.Name, err)
+		log.Debugf("[capabilities] %s: probe failed: %v", srv.Name, proxy.SanitizeError(err))
 		return out
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Debugf("[capabilities] %s: close probe response: %v", srv.Name, err)
+			log.Debugf("[capabilities] %s: close probe response: %v", srv.Name, proxy.SanitizeError(err))
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
@@ -176,14 +179,20 @@ func probeServerCapabilities(ctx context.Context, srv *domain.Server) serverCapa
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		log.Debugf("[capabilities] %s: read probe response: %v", srv.Name, err)
+		log.Debugf("[capabilities] %s: read probe response: %v", srv.Name, proxy.SanitizeError(err))
 		return out
 	}
-	return parseCapabilities(body)
+	caps, ok := parseCapabilities(body)
+	if !ok {
+		return out
+	}
+	return caps
 }
 
 // parseCapabilities reads a /v1/models listing into per-model capability facts.
-func parseCapabilities(body []byte) serverCapabilities {
+// The boolean is false when the body is not a model listing; callers must keep
+// their previous capabilities in that case.
+func parseCapabilities(body []byte) (serverCapabilities, bool) {
 	out := serverCapabilities{vision: make(map[string]*bool), audio: make(map[string]bool), context: make(map[string]int)}
 
 	var payload struct {
@@ -200,7 +209,12 @@ func parseCapabilities(body []byte) serverCapabilities {
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		log.Debugf("[capabilities] probe response is not a model listing: %v", err)
-		return out
+		return out, false
+	}
+
+	if payload.Data == nil {
+		log.Debugf("[capabilities] probe response is not a model listing: missing data")
+		return out, false
 	}
 
 	for _, m := range payload.Data {
@@ -236,7 +250,7 @@ func parseCapabilities(body []byte) serverCapabilities {
 		v := seen
 		out.vision[m.ID] = &v
 	}
-	return out
+	return out, true
 }
 
 func containsImageModality(modalities *[]string) bool {

@@ -24,9 +24,9 @@ import (
 func probeClient(srv *domain.Server) (*http.Client, error) {
 	transport, err := proxy.TransportFor(srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert)
 	if err != nil {
-		return nil, err
+		return nil, proxy.SanitizeError(err)
 	}
-	return &http.Client{Transport: transport, Timeout: 10 * time.Second}, nil
+	return &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: proxy.NoRedirect}, nil
 }
 
 // Handler serves the admin API for managing servers and routing rules.
@@ -214,7 +214,10 @@ func (h *Handler) addServer(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	h.audit(req, "add server %s (%s)", srv.ID, srv.URL)
+	if h.health != nil {
+		h.health.MarkHealthy(srv.ID)
+	}
+	h.audit(req, "add server %s", srv.ID)
 	writeJSON(w, http.StatusCreated, srv)
 }
 
@@ -256,7 +259,7 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 
 	proxyReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, config.ModelsURL(srv), nil)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid server URL: "+err.Error())
+		writeError(w, http.StatusBadRequest, "invalid server URL: "+proxy.SanitizeError(err).Error())
 		return
 	}
 
@@ -267,17 +270,17 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 
 	client, err := probeClient(srv)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusBadRequest, proxy.SanitizeError(err).Error())
 		return
 	}
 	resp, err := client.Do(proxyReq)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "failed to reach server: "+err.Error())
+		writeError(w, http.StatusBadGateway, "failed to reach server: "+proxy.SanitizeError(err).Error())
 		return
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Errorf("getServerModels: failed to close response body: %v", err)
+			log.Errorf("getServerModels: failed to close response body: %v", proxy.SanitizeError(err))
 		}
 	}()
 
@@ -296,7 +299,7 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdminBodyBytes+1))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "failed to read server response: "+err.Error())
+		writeError(w, http.StatusBadGateway, "failed to read server response: "+proxy.SanitizeError(err).Error())
 		return
 	}
 	if len(body) > maxAdminBodyBytes {
@@ -332,7 +335,7 @@ func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 
 	testReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, config.ModelsURL(&srv), nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to create request: "+err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to create request: "+proxy.SanitizeError(err).Error())
 		return
 	}
 
@@ -345,7 +348,7 @@ func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      false,
-			"message": err.Error(),
+			"message": proxy.SanitizeError(err).Error(),
 		})
 		return
 	}
@@ -356,13 +359,13 @@ func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":      false,
-			"message": "connection failed: " + err.Error(),
+			"message": "connection failed: " + proxy.SanitizeError(err).Error(),
 		})
 		return
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Errorf("testServer: failed to close response body: %v", err)
+			log.Errorf("testServer: failed to close response body: %v", proxy.SanitizeError(err))
 		}
 	}()
 
@@ -371,7 +374,7 @@ func (h *Handler) testServer(w http.ResponseWriter, req *http.Request) {
 		buf := make([]byte, 200)
 		n, err := resp.Body.Read(buf)
 		if err != nil && err != io.EOF {
-			log.Errorf("testServer: failed to read response body: %v", err)
+			log.Errorf("testServer: failed to read response body: %v", proxy.SanitizeError(err))
 		}
 		bodySnippet = string(buf[:n])
 	}

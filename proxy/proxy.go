@@ -51,8 +51,14 @@ var upstreamTransport = &http.Transport{
 	TLSHandshakeTimeout: 10 * time.Second,
 }
 
+// A backend redirect is a response for the client, not an invitation to send
+// this request's credentials to another host.
+func NoRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 // upstreamClient is the shared HTTP client for all upstream requests.
-var upstreamClient = &http.Client{Transport: upstreamTransport}
+var upstreamClient = &http.Client{Transport: upstreamTransport, CheckRedirect: NoRedirect}
 
 // proxyTransports caches one transport per proxy URL ("" = direct), so
 // connections to a proxy are pooled and reused across requests. Building a
@@ -87,16 +93,71 @@ func transportFor(proxyURL string, headerTimeout time.Duration, insecureTLS bool
 // headerTimeoutTransports caches one transport per (proxy URL, header bound).
 var headerTimeoutTransports sync.Map
 
-// proxyURLForLog strips userinfo: a proxy URL carries credentials as routinely
-// as a webhook carries a token, and the URL must never reach a log line or an
-// error text.
+// proxyURLForLog keeps only the scheme and host: a proxy URL carries credentials
+// as routinely as a webhook carries a token, and neither userinfo, query, nor
+// path may reach a log line or an error text.
 func proxyURLForLog(raw string) string {
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return "<unparseable>"
 	}
-	u.User = nil
-	return u.String()
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+// sanitizedError keeps the useful error chain while presenting text that cannot
+// repeat a URL's userinfo, query, or path. The cause is already sanitized when
+// it is unwrapped, so errors.As does not hand a caller the original URL error.
+type sanitizedError struct {
+	cause error
+	text  string
+}
+
+func (e *sanitizedError) Error() string { return e.text }
+func (e *sanitizedError) Unwrap() error { return e.cause }
+
+// SanitizeError removes URL credentials from HTTP and URL parsing errors. It
+// retains the operation, host, and underlying error for diagnostics.
+func SanitizeError(err error) error {
+	safe, _ := sanitizeError(err)
+	return safe
+}
+
+func sanitizeError(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if urlErr, ok := err.(*url.Error); ok {
+		safe := *urlErr
+		safe.URL = proxyURLForLog(urlErr.URL)
+		safeErr, _ := sanitizeError(urlErr.Err)
+		safeErr = redactErrorText(safeErr, urlErr.URL, safe.URL)
+		safe.Err = safeErr
+		return &safe, true
+	}
+	cause := errors.Unwrap(err)
+	if cause == nil {
+		return err, false
+	}
+	safeCause, changed := sanitizeError(cause)
+	if !changed {
+		return err, false
+	}
+	text := strings.Replace(err.Error(), cause.Error(), safeCause.Error(), 1)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		text = strings.ReplaceAll(text, urlErr.URL, proxyURLForLog(urlErr.URL))
+	}
+	return &sanitizedError{cause: safeCause, text: text}, true
+}
+
+func redactErrorText(err error, rawURL, safeURL string) error {
+	if err == nil || rawURL == "" || !strings.Contains(err.Error(), rawURL) {
+		return err
+	}
+	return &sanitizedError{cause: err, text: strings.ReplaceAll(err.Error(), rawURL, safeURL)}
 }
 
 // TransportFor returns the transport for requests that go through proxyURL
@@ -166,7 +227,7 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		default: // socks5, socks5h
 			dialer, err := xproxy.FromURL(u, xproxy.Direct)
 			if err != nil {
-				return nil, fmt.Errorf("invalid proxy URL %q: %v", proxyURLForLog(proxyURL), err)
+				return nil, fmt.Errorf("invalid proxy URL %q", proxyURLForLog(proxyURL))
 			}
 			// Route every dial (plain and TLS) through the SOCKS tunnel; the
 			// transport performs the TLS handshake itself over the returned conn.
@@ -599,6 +660,7 @@ type metricsWriter struct {
 	startTime       time.Time
 	responseSize    int64
 	bodyBuffer      *bytes.Buffer
+	errorBody       []byte // first 4096 bytes of an error response, before tail trimming
 	contentType     string
 	contentEncoding string
 	retryAfter      time.Duration // backend's Retry-After hint (0 = none)
@@ -666,19 +728,25 @@ func (m *metricsWriter) Write(data []byte) (int, error) {
 	if m.firstWrite.IsZero() {
 		m.firstWrite = time.Now()
 	}
+	if m.statusCode >= 400 && len(m.errorBody) < 4096 {
+		take := min(4096-len(m.errorBody), len(data))
+		m.errorBody = append(m.errorBody, data[:take]...)
+	}
+	buffered := data
 	if m.bodyBuffer.Len()+len(data) > maxBufferedBodyBytes {
 		// Keep the LAST maxBufferedBodyBytes: usage and native timings sit at the
 		// end of the body. The trim is total-minus-cap, not cap-minus-chunk.
 		excess := m.bodyBuffer.Len() + len(data) - maxBufferedBodyBytes
 		if excess >= m.bodyBuffer.Len() {
-			// The single chunk alone exceeds the cap: keep its tail only.
+			// The single chunk alone exceeds the cap: keep its tail only in the
+			// metrics window, never in the bytes forwarded to the client.
 			m.bodyBuffer.Reset()
-			data = data[len(data)-maxBufferedBodyBytes:]
+			buffered = data[len(data)-maxBufferedBodyBytes:]
 		} else {
 			m.bodyBuffer.Next(excess)
 		}
 	}
-	m.bodyBuffer.Write(data)
+	m.bodyBuffer.Write(buffered)
 	if m.trace != nil {
 		m.trace.WriteResponse(data)
 	}
@@ -697,11 +765,7 @@ func (m *metricsWriter) metrics() ProxyMetrics {
 	pm := extractUsageFromResponse(m.bodyBuffer.Bytes(), m.contentEncoding, isStream)
 	pm.StatusCode = m.statusCode
 	if m.statusCode >= 400 {
-		body := m.bodyBuffer.Bytes()
-		if len(body) > 4096 {
-			body = body[:4096]
-		}
-		pm.ErrorBody = string(body)
+		pm.ErrorBody = string(m.errorBody)
 	}
 	pm.TTFBMs = ttfb
 	pm.ResponseSize = m.responseSize
@@ -1496,11 +1560,11 @@ type MidStreamError struct {
 }
 
 func (e *MidStreamError) Error() string {
-	return fmt.Sprintf("mid-stream error after %d bytes: %v", e.Written, e.Err)
+	return fmt.Sprintf("mid-stream error after %d bytes: %v", e.Written, SanitizeError(e.Err))
 }
 
 func (e *MidStreamError) Unwrap() error {
-	return e.Err
+	return SanitizeError(e.Err)
 }
 
 // StreamErrorResponse is returned when the backend answers a 5xx whose body is
@@ -1594,7 +1658,7 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 
 	target, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse target URL: %w", err)
+		return nil, fmt.Errorf("parse target URL: %w", SanitizeError(err))
 	}
 
 	// A conversion aims the request at the dialect's endpoint; "" = the client's
@@ -1773,7 +1837,7 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 		if transportErr != nil {
 			return nil, transportErr
 		}
-		client = &http.Client{Transport: transport}
+		client = &http.Client{Transport: transport, CheckRedirect: NoRedirect}
 	}
 	upstreamResp, err := client.Do(proxyReq)
 	if err != nil {
@@ -1782,7 +1846,7 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("upstream request failed: %w", err)
+		return nil, fmt.Errorf("upstream request failed: %w", SanitizeError(err))
 	}
 	defer func() {
 		if err := upstreamResp.Body.Close(); err != nil {
@@ -1797,25 +1861,30 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 	// `pre` carries the peeked bytes into the normal relay below when the body
 	// turns out to be a real error payload (5xx forwarding stays unchanged).
 	var pre []byte
+	var readErr error
 	if retryableUpstreamStatus(upstreamResp.StatusCode) {
 		const peekLimit = 32 * 1024
-		pre, _ = io.ReadAll(io.LimitReader(upstreamResp.Body, peekLimit+1))
-		if looksLikeStreamFrameBody(pre) {
+		pre, readErr = io.ReadAll(io.LimitReader(upstreamResp.Body, peekLimit+1))
+		if readErr == nil && looksLikeStreamFrameBody(pre) {
 			m := mw.metrics()
 			m.StatusCode = upstreamResp.StatusCode
 			return &m, &StreamErrorResponse{StatusCode: upstreamResp.StatusCode, Body: string(pre)}
 		}
 		// An oversized body is not worth buffering for one retry: relay it.
-		if len(pre) <= peekLimit {
+		if readErr != nil || len(pre) <= peekLimit {
 			// The peek path never writes through mw, so mw.WriteHeader (which is
 			// where Retry-After is normally captured) never ran for this response.
 			mw.retryAfter = RetryAfterHeader(upstreamResp.Header)
 			m := mw.metrics()
 			m.StatusCode = upstreamResp.StatusCode
-			if len(pre) > 4096 {
-				pre = pre[:4096]
+			errorBody := pre
+			if len(errorBody) > 4096 {
+				errorBody = errorBody[:4096]
 			}
-			m.ErrorBody = string(pre)
+			m.ErrorBody = string(errorBody)
+			if readErr != nil {
+				return &m, fmt.Errorf("read upstream HTTP %d error response: %w", upstreamResp.StatusCode, SanitizeError(readErr))
+			}
 			return &m, &UpstreamResponseError{
 				StatusCode: upstreamResp.StatusCode,
 				Header:     upstreamResp.Header.Clone(),
@@ -2038,7 +2107,7 @@ func sendMidStreamError(w http.ResponseWriter, err error, anthropic bool) {
 	if writeErr != nil {
 		log.Errorf("failed to send mid-stream error event to client: %v", writeErr)
 	}
-	log.Errorf("backend died mid-stream, client sent %q: %v", midStreamErrorMessage, err)
+	log.Errorf("backend died mid-stream, client sent %q: %v", midStreamErrorMessage, SanitizeError(err))
 	// Flush immediately
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
