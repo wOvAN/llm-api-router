@@ -244,7 +244,7 @@ func TestResponseTranslatesErrorEnvelope(t *testing.T) {
 // block), and a tool call with no id keeps a synthetic one — an Anthropic client
 // keys its tool_result on that id.
 func TestChatToMessagesToolArguments(t *testing.T) {
-	for _, args := range []string{`"{\"u\":1}"`, `{"u": 1}`, `""`, `"not json"`} {
+	for _, args := range []string{`"{\"u\":1}"`, `{"u": 1}`, `""`, `"not json"`, `null`, `"null"`} {
 		out, _, err := ChatToMessages([]byte(`{"id":"c","model":"m","choices":[{"message":` +
 			`{"role":"assistant","content":"t","tool_calls":[{"function":{"name":"f","arguments":` +
 			args + `}}]}}]}`))

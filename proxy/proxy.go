@@ -910,7 +910,7 @@ func rewriteModelInResponse(data []byte, oldModel, newModel string) ([]byte, str
 		return data, ""
 	}
 	log.Debugf("modelRewrite: replaced %d occurrence(s) of %q → %q", n, oldModel, newModel)
-	return result, ""
+	return result, oldModel
 }
 
 // replaceAnyModelValue replaces any "model":"X" with "model":"newModel".
@@ -1581,11 +1581,16 @@ func looksLikeStreamFrameBody(body []byte) bool {
 // Mid-stream errors (backend disconnects after headers are sent) are detected
 // and returned as *MidStreamError. The client receives an error event appended
 // to the stream, but fallback is not possible because headers are already sent.
-func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http.Request, w http.ResponseWriter, targetModel, originalModel string, rh *RouterHeaders, strip bool, ping []byte) (*ProxyMetrics, error) {
-	rawURL := targetURL
+// NormalizeBaseURL applies the router's default scheme to a backend base URL.
+func NormalizeBaseURL(rawURL string) string {
 	if !strings.Contains(rawURL, "://") {
-		rawURL = "https://" + rawURL
+		return "https://" + rawURL
 	}
+	return rawURL
+}
+
+func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http.Request, w http.ResponseWriter, targetModel, originalModel string, rh *RouterHeaders, strip bool, ping []byte) (*ProxyMetrics, error) {
+	rawURL := NormalizeBaseURL(targetURL)
 
 	target, err := url.Parse(rawURL)
 	if err != nil {
@@ -1842,7 +1847,9 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 	// frames (Anthropic "event: ping" or OpenAI comment); wait signals use a
 	// custom `router_wait` event that SDKs ignore but that keeps the TCP read
 	// side alive.
-	isStream := strings.Contains(upstreamResp.Header.Get("Content-Type"), "text/event-stream")
+	contentType := upstreamResp.Header.Get("Content-Type")
+	isStream := strings.Contains(contentType, "text/event-stream")
+	isJSON := strings.Contains(contentType, "application/json")
 	if ka != nil && isStream {
 		ka.Start()
 	}
@@ -1943,9 +1950,11 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 					m.BackendModel = mrw.capturedModel
 					return &m, ctx.Err()
 				}
+				// The status header has already gone out, so this write failure is
+				// also mid-stream: retrying would append a second response.
 				m := mw.metrics()
 				m.BackendModel = mrw.capturedModel
-				return &m, fmt.Errorf("write to client: %w", writeErr)
+				return &m, &MidStreamError{Err: fmt.Errorf("write to client: %w", writeErr), Written: m.ResponseSize}
 			}
 			// Flush after every chunk so the client receives each SSE event as it
 			// is produced (proper relay behavior), instead of net/http's 4KB-buffered
@@ -1963,9 +1972,13 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 				m.BackendModel = mrw.capturedModel
 				return &m, ctx.Err()
 			}
-			// Send error event to the client (protocol-appropriate frame)
+			// Send an error event only where the client can parse one. Binary and
+			// other raw bodies must keep their original bytes; JSON retains the
+			// existing buffered-answer behavior.
 			tw.passthrough()
-			sendMidStreamError(ld, readErr, strings.Contains(req.URL.Path, "/messages"))
+			if isStream || isJSON {
+				sendMidStreamError(ld, readErr, strings.Contains(req.URL.Path, "/messages"))
+			}
 			m := mw.metrics()
 			m.BackendModel = mrw.capturedModel
 			return &m, &MidStreamError{Err: readErr, Written: m.ResponseSize}

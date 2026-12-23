@@ -419,9 +419,31 @@ func auditConfig(configFile string, store *config.Store) (unknownKeys, danglingR
 // path is fixed; a flaky-but-recovering GPU is why the threshold exists).
 func applyRuntimeSettings(store *config.Store, health *config.HealthTracker, limiter *config.RateLimiter) {
 	s := store.GetSettings()
-	health.SetInterval(time.Duration(s.Health.IntervalSeconds) * time.Second)
-	health.SetProbe(s.Health.Path, time.Duration(s.Health.TimeoutSeconds)*time.Second)
-	limiter.SetThresholds(s.Limiter.AllowedFails, time.Duration(s.Limiter.CooldownSeconds)*time.Second)
+	interval := time.Duration(s.Health.IntervalSeconds) * time.Second
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	health.SetInterval(interval)
+
+	probePath := s.Health.Path
+	if probePath == "" {
+		probePath = "/v1/models"
+	}
+	timeout := time.Duration(s.Health.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	health.SetProbe(probePath, timeout)
+
+	maxFails := s.Limiter.AllowedFails
+	if maxFails <= 0 {
+		maxFails = 5
+	}
+	cooldown := time.Duration(s.Limiter.CooldownSeconds) * time.Second
+	if cooldown <= 0 {
+		cooldown = 5 * time.Minute
+	}
+	limiter.SetThresholds(maxFails, cooldown)
 	// A nil alerter (no webhook configured) is the silent case, so the install is
 	// unconditional: a reload that clears the webhook has to clear the hook too.
 	alerter := config.NewWebhookAlerter(s.Alerts)
@@ -440,7 +462,7 @@ type clientEdge struct {
 	store   *config.Store
 	inner   http.Handler
 	next    atomic.Pointer[http.Handler]
-	limiter *config.InboundLimiter // kept for its denial counter (see Denied)
+	limiter atomic.Pointer[config.InboundLimiter] // kept for its denial counter (see Denied)
 }
 
 func newClientEdge(store *config.Store, inner http.Handler) *clientEdge {
@@ -453,16 +475,21 @@ func newClientEdge(store *config.Store, inner http.Handler) *clientEdge {
 // when the limit is off). Shedding traffic has to reach the operator, not only
 // the client that got the 429.
 func (e *clientEdge) Denied() int64 {
-	return e.limiter.Denied()
+	limiter := e.limiter.Load()
+	if limiter == nil {
+		return 0
+	}
+	return limiter.Denied()
 }
 
 // Rebuild assembles the chain from the settings the store holds right now.
 func (e *clientEdge) Rebuild() {
 	s := e.store.GetSettings()
 	h := e.inner
-	e.limiter = config.NewInboundLimiter(s.Inbound)
-	h = e.limiter.Middleware(h)
+	limiter := config.NewInboundLimiter(s.Inbound)
+	h = limiter.Middleware(h)
 	h = config.NewCORS(s.CORS).Middleware(h)
+	e.limiter.Store(limiter)
 	e.next.Store(&h)
 }
 

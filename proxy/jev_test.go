@@ -85,6 +85,20 @@ func TestAskJev(t *testing.T) {
 	}
 }
 
+func TestAskJevDefaultsScheme(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"model":{"type":"choice","choice":"haiku"}}}`))
+	}))
+	defer srv.Close()
+
+	_, err := AskJev(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "", "", nil, nil,
+		map[string]JevQuestion{"model": {Type: "choice"}}, "", true, "", time.Second)
+	if err != nil {
+		t.Fatalf("AskJev with a schemeless URL: %v", err)
+	}
+}
+
 // A Choice answer without an explicit confidence reports the winning option's
 // probability instead.
 func TestAskJevConfidenceFromProbabilities(t *testing.T) {

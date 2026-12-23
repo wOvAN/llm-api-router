@@ -16,9 +16,10 @@ import (
 
 // Store provides thread-safe access to the configuration with file persistence.
 type Store struct {
-	mu       sync.RWMutex
-	config   *domain.Config
-	filepath string
+	mu        sync.RWMutex
+	config    *domain.Config
+	persisted *domain.Config
+	filepath  string
 }
 
 // NewStore creates a new config store, loading from file if it exists.
@@ -32,6 +33,7 @@ func NewStore(filepath string) (*Store, error) {
 		filepath: filepath,
 	}
 
+	s.persisted = cloneConfig(s.config)
 	if err := s.Load(); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
@@ -84,15 +86,27 @@ func (s *Store) Load() error {
 	}
 
 	s.config = &cfg
+	s.persisted = cloneConfig(s.config)
 	return nil
 }
 
-// save writes the current config to the JSON file.
+// save writes the current config to the JSON file. A failed write restores the
+// last persisted config, so an admin error does not leave live routing changed.
 // Caller must hold s.mu write lock.
+func (s *Store) save() error {
+	if err := s.write(s.config); err != nil {
+		s.config = cloneConfig(s.persisted)
+		return err
+	}
+	s.persisted = cloneConfig(s.config)
+	return nil
+}
+
+// write marshals and writes cfg without changing the in-memory config.
 // Direct write instead of rename-tmp: rename fails on Docker bind mounts
 // with "device or resource busy". The mutex provides write safety.
-func (s *Store) save() error {
-	data, err := json.MarshalIndent(s.config, "", "  ")
+func (s *Store) write(cfg *domain.Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
@@ -106,12 +120,12 @@ func (s *Store) save() error {
 	// every admin write and carries every backend's API key, so a process killed
 	// mid-write would otherwise boot an empty router with no way back.
 	if prev, readErr := os.ReadFile(s.filepath); readErr == nil && len(prev) > 0 {
-		if err := os.WriteFile(s.filepath+".bak", prev, 0644); err != nil {
+		if err := os.WriteFile(s.filepath+".bak", prev, 0600); err != nil {
 			log.Warnf("failed to back up %s: %v", s.filepath, err)
 		}
 	}
 
-	return os.WriteFile(s.filepath, data, 0644)
+	return os.WriteFile(s.filepath, data, 0600)
 }
 
 // Save writes the current config to the JSON file atomically.
@@ -126,14 +140,20 @@ func (s *Store) GetConfig() *domain.Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	return cloneConfig(s.config)
+}
+
+// cloneConfig returns a deep copy of a config, including the slices and maps
+// that a struct assignment would share with the live configuration.
+func cloneConfig(in *domain.Config) *domain.Config {
 	cfg := &domain.Config{
-		Servers:         make(map[string]*domain.Server, len(s.config.Servers)),
-		Profiles:        make([]domain.RuleProfile, len(s.config.Profiles)),
-		ActiveProfileID: s.config.ActiveProfileID,
-		Settings:        cloneSettings(s.config.Settings),
+		Servers:         make(map[string]*domain.Server, len(in.Servers)),
+		Profiles:        make([]domain.RuleProfile, len(in.Profiles)),
+		ActiveProfileID: in.ActiveProfileID,
+		Settings:        cloneSettings(in.Settings),
 	}
 
-	for id, srv := range s.config.Servers {
+	for id, srv := range in.Servers {
 		srvCopy := *srv
 		srvCopy.APITypes = make([]domain.APIType, len(srv.APITypes))
 		copy(srvCopy.APITypes, srv.APITypes)
@@ -152,7 +172,7 @@ func (s *Store) GetConfig() *domain.Config {
 		cfg.Servers[id] = &srvCopy
 	}
 
-	for i, p := range s.config.Profiles {
+	for i, p := range in.Profiles {
 		cfg.Profiles[i] = domain.RuleProfile{
 			ID:    p.ID,
 			Name:  p.Name,
@@ -284,6 +304,14 @@ func cloneHeaders(h map[string]string) map[string]string {
 	return out
 }
 
+func cloneBool(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	out := *v
+	return &out
+}
+
 func (s *Store) AddServer(srv *domain.Server) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -299,6 +327,7 @@ func (s *Store) AddServer(srv *domain.Server) error {
 	added.APITypes = apis
 	added.Protocols = protos
 	added.Headers = cloneHeaders(srv.Headers)
+	added.ProxyEnabled = cloneBool(srv.ProxyEnabled)
 	s.config.Servers[srv.ID] = &added
 	return s.save()
 }
@@ -320,6 +349,7 @@ func (s *Store) UpdateServer(id string, srv *domain.Server) error {
 	updated.APITypes = apis
 	updated.Protocols = protos
 	updated.Headers = cloneHeaders(srv.Headers)
+	updated.ProxyEnabled = cloneBool(srv.ProxyEnabled)
 	s.config.Servers[id] = &updated
 	return s.save()
 }
@@ -691,6 +721,10 @@ func cloneRule(rule *domain.RoutingRule) *domain.RoutingRule {
 		if rule.Jev.Candidates != nil {
 			jev.Candidates = make([]domain.JevCandidate, len(rule.Jev.Candidates))
 			copy(jev.Candidates, rule.Jev.Candidates)
+			for i := range jev.Candidates {
+				jev.Candidates[i].Vision = cloneBool(rule.Jev.Candidates[i].Vision)
+				jev.Candidates[i].Enabled = cloneBool(rule.Jev.Candidates[i].Enabled)
+			}
 		}
 		cpy.Jev = &jev
 	}
@@ -701,6 +735,9 @@ func cloneRule(rule *domain.RoutingRule) *domain.RoutingRule {
 	if rule.Fallbacks != nil {
 		cpy.Fallbacks = make([]domain.FallbackEntry, len(rule.Fallbacks))
 		copy(cpy.Fallbacks, rule.Fallbacks)
+		for i := range cpy.Fallbacks {
+			cpy.Fallbacks[i].Enabled = cloneBool(rule.Fallbacks[i].Enabled)
+		}
 	}
 	if rule.FallbackServerIDs != nil {
 		cpy.FallbackServerIDs = make([]string, len(rule.FallbackServerIDs))

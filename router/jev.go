@@ -93,7 +93,7 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 		images = requestImages
 	}
 
-	pool := j.EnabledCandidates()
+	pool := jevPoolForRule(rule)
 	if len(pool) == 0 {
 		out.Reason = "no-pool"
 		return nil, out
@@ -268,9 +268,12 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 		choice = def
 		out.Reason = "context-no-downgrade"
 	}
-	// Pin the served candidate for this conversation's follow-up turns.
-	if choice >= 0 {
-		r.jevStickyPut(sessionKey, ids[choice])
+	// The router records the candidate that actually serves. A bypass or an
+	// unusable decision must leave an existing conversation pin untouched.
+	pinKey := sessionKey
+	switch out.Reason {
+	case "off", "unavailable", "unknown-choice", "cache-unknown":
+		pinKey = ""
 	}
 
 	order := []int{choice}
@@ -298,17 +301,28 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 			continue
 		}
 		tm := pool[i].TargetModel
-		if tm == "" {
-			tm = rule.TargetModel
-		}
 		window := pool[i].ContextWindow
 		if window == 0 {
 			window = rule.ContextWindow
 		}
 		attempts = append(attempts, serverAttempt{server: srv, targetModel: tm,
-			convert: pool[i].Convert, contextWindow: window})
+			convert: pool[i].Convert, contextWindow: window,
+			jevCandidate: ids[i], jevPinKey: pinKey})
 	}
 	return attempts, out
+}
+
+// jevPool returns enabled candidates with the rule's target inherited by entries
+// that leave their own target empty. Attempts, decision IDs, capability probes,
+// and /v1/models all use this same pool.
+func jevPoolForRule(rule *domain.RoutingRule) []domain.JevCandidate {
+	pool := rule.Jev.EnabledCandidates()
+	for i := range pool {
+		if pool[i].TargetModel == "" {
+			pool[i].TargetModel = rule.TargetModel
+		}
+	}
+	return pool
 }
 
 // jevCandidateIDs names each pool entry for the decision model: its target

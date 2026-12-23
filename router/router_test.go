@@ -722,6 +722,27 @@ func TestHandleFailedAttemptCountsAgainstItsServer(t *testing.T) {
 	}
 }
 
+func TestHandleTransportAttemptUsesTransportStatusClass(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	dead.Close()
+
+	r, store, ms, _ := newTestRouter(t)
+	addTestRoute(t, store, "m", dead.URL)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if got := w.Result().StatusCode; got != http.StatusBadGateway {
+		t.Fatalf("response status = %d, want 502", got)
+	}
+
+	sum := ms.Summaries()["server:s1"]
+	if got := sum.StatusClassCount["transport"]; got != 1 {
+		t.Errorf("transport attempts = %d, want 1; status classes = %+v", got, sum.StatusClassCount)
+	}
+}
+
 func TestHandleTTSBinaryPassthrough(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if answerProbe(w, r) {
@@ -2020,6 +2041,33 @@ func TestRateLimit429ImmediateCooldownSkipsServer(t *testing.T) {
 	}
 }
 
+func TestHandleRedirectDoesNotClearRateLimitCooldown(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	r, store, _, _ := newTestRouter(t)
+	addTestRoute(t, store, "gpt-4", backend.URL)
+	rl := config.NewRateLimiter(5, 60*time.Second, 5*time.Minute)
+	r = New(store, r.metrics, nil, rl, nil, nil, nil)
+	rl.RecordFailure("s1", http.StatusTooManyRequests)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if got := w.Result().StatusCode; got != http.StatusFound {
+		t.Fatalf("status = %d, want 302", got)
+	}
+	if d := rl.CooldownRemaining("s1"); d <= 0 {
+		t.Fatal("a 3xx response cleared the backend cooldown")
+	}
+}
+
 func TestQuotaTPMBlocksRoutesToFallback(t *testing.T) {
 	// Primary exhausts its TPM quota on the first request; the second request
 	// must be routed to the fallback.
@@ -2803,9 +2851,9 @@ func TestMidStreamFailureCountsTowardServerCooldown(t *testing.T) {
 	}))
 	defer faulty.Close()
 
-	r, store, ms, ts := newTestRouter(t)
+	_, store, ms, ts := newTestRouter(t)
 	rl := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
-	r = New(store, ms, nil, rl, nil, ts, nil)
+	r := New(store, ms, nil, rl, nil, ts, nil)
 
 	_ = store.AddServer(&domain.Server{ID: "faulty", Name: "Faulty", URL: faulty.URL,
 		APITypes: []domain.APIType{domain.APITypeOpenAI}})

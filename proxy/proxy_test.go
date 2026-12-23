@@ -1442,6 +1442,36 @@ func (w *testResponseWriter) WriteHeader(code int) {
 	w.headerCalled = true
 }
 
+type failingWriteResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingWriteResponseWriter) Header() http.Header  { return w.header }
+func (w *failingWriteResponseWriter) WriteHeader(code int) { w.status = code }
+func (w *failingWriteResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client write failed")
+}
+
+func TestStreamProxyClientWriteErrorIsMidStream(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m"}`))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Body = io.NopCloser(req.Body)
+	w := &failingWriteResponseWriter{header: make(http.Header)}
+	_, err := StreamProxy(context.Background(), backend.URL, "", req, w, "m", "m", nil, false, nil)
+	if w.status != http.StatusOK {
+		t.Fatalf("response status = %d, want 200 before the client write failure", w.status)
+	}
+	if _, ok := errors.AsType[*MidStreamError](err); !ok {
+		t.Fatalf("client write error after headers = %v, want *MidStreamError", err)
+	}
+}
+
 func TestMidStreamError(t *testing.T) {
 	// Simulate a backend that sends some data, then disconnects mid-stream
 	primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1623,6 +1653,9 @@ func TestStreamProxyAnthropicRewrite(t *testing.T) {
 	}
 	if pm.StatusCode != 200 {
 		t.Fatalf("status = %d, want 200", pm.StatusCode)
+	}
+	if pm.BackendModel != backendModel {
+		t.Errorf("backend model = %q, want %q before response rewriting", pm.BackendModel, backendModel)
 	}
 
 	// Check the response has the client's model name
@@ -2375,6 +2408,31 @@ func TestStreamProxyMidStreamErrorDeliversBufferedJSON(t *testing.T) {
 	}
 	if len(tr.bodies) != 0 {
 		t.Fatalf("a truncated body must go out native, not be translated: %q", tr.bodies)
+	}
+}
+
+func TestStreamProxyMidStreamErrorDoesNotCorruptAudio(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write([]byte("RIFF....")) //nolint:errcheck
+		w.(http.Flusher).Flush()
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"tts"}`))
+	req.Body = io.NopCloser(req.Body)
+	w := httptest.NewRecorder()
+	_, err := StreamProxy(req.Context(), backend.URL, "key", req, w, "tts", "tts", nil, false, nil)
+	if _, ok := errors.AsType[*MidStreamError](err); !ok {
+		t.Fatalf("a broken audio response must remain a mid-stream error, got %v", err)
+	}
+	if body := w.Body.String(); body != "RIFF...." {
+		t.Fatalf("audio response was corrupted: %q", body)
 	}
 }
 

@@ -68,6 +68,77 @@ func TestResponsesToChatRequest(t *testing.T) {
 	}
 }
 
+func TestResponsesToChatSystemContentParts(t *testing.T) {
+	in := `{"model":"m","input":[` +
+		`{"role":"system","content":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second"}]},` +
+		`{"role":"developer","content":[{"type":"input_text","text":"third"},{"type":"input_text","text":"fourth"}]},` +
+		`{"role":"user","content":"go"}]}`
+	out, notes, err := ResponsesToChat([]byte(in), Options{})
+	if err != nil {
+		t.Fatalf("ResponsesToChat: %v", err)
+	}
+	m := decodeMap(t, out)
+	msgs, _ := m["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %+v, want one system message and one user message", msgs)
+	}
+	sys, _ := msgs[0].(map[string]any)
+	if sys["content"] != "first\nsecond\nthird\nfourth" {
+		t.Errorf("system content = %q, want all text parts", sys["content"])
+	}
+	if len(notes) != 0 {
+		t.Errorf("notes = %v, want no loss for text parts", notes)
+	}
+}
+
+func TestResponsesToChatSystemImagePartIsReported(t *testing.T) {
+	in := `{"model":"m","input":[{"role":"system","content":[` +
+		`{"type":"input_text","text":"keep"},{"type":"input_image","image_url":"https://x/y.png"}]},` +
+		`{"role":"user","content":"go"}]}`
+	_, _, err := ResponsesToChat([]byte(in), Options{})
+	var e *Error
+	if err == nil || !asError(err, &e) || e.Field != "system" {
+		t.Fatalf("system image must be refused by default, got %v", err)
+	}
+	out, notes, err := ResponsesToChat([]byte(in), Options{DropParams: true})
+	if err != nil {
+		t.Fatalf("ResponsesToChat with drop_params: %v", err)
+	}
+	m := decodeMap(t, out)
+	msgs, _ := m["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %+v, want system and user", msgs)
+	}
+	sys, _ := msgs[0].(map[string]any)
+	if sys["content"] != "keep" {
+		t.Errorf("system content = %q, want the retained text", sys["content"])
+	}
+	if !slices.Contains(notes, "system=dropped") {
+		t.Errorf("notes = %v, want system=dropped", notes)
+	}
+}
+
+func TestResponsesToChatReasoningSummaryArray(t *testing.T) {
+	in := `{"model":"m","input":"x","reasoning":{"effort":"high","summary":[` +
+		`{"type":"summary_text","text":"because"}]}}`
+	_, _, err := ResponsesToChat([]byte(in), Options{})
+	var e *Error
+	if err == nil || !asError(err, &e) || e.Field != "reasoning.summary" {
+		t.Fatalf("array summary must be refused as reasoning.summary, got %v", err)
+	}
+	out, notes, err := ResponsesToChat([]byte(in), Options{DropParams: true})
+	if err != nil {
+		t.Fatalf("ResponsesToChat with drop_params: %v", err)
+	}
+	m := decodeMap(t, out)
+	if m["reasoning_effort"] != "high" {
+		t.Errorf("reasoning_effort = %v, want high", m["reasoning_effort"])
+	}
+	if !slices.Contains(notes, "reasoning.summary=dropped") {
+		t.Errorf("notes = %v, want reasoning.summary=dropped", notes)
+	}
+}
+
 // A plain string `input` is the shape every SDK's convenience builder sends, and
 // `instructions` is absent there.
 func TestResponsesToChatStringInput(t *testing.T) {

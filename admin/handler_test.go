@@ -680,6 +680,26 @@ func TestGetServerModelsInvalidURL(t *testing.T) {
 	}
 }
 
+func TestGetServerModelsRejectsOversizedBackendBody(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[]}` + strings.Repeat(" ", maxAdminBodyBytes)))
+	}))
+	defer backend.Close()
+
+	h, store, _ := newTestHandler(t)
+	if err := store.AddServer(&domain.Server{ID: "s1", URL: backend.URL}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/servers/s1/models", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("got status %d, want 502 for an oversized backend response (%s)", w.Code, w.Body.String())
+	}
+}
+
 func TestTraceStartAndStop(t *testing.T) {
 	h, _, ts := newTestHandler(t)
 

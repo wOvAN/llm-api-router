@@ -986,6 +986,9 @@ async function saveRule() {
     data.server_id = '';
     data.fallbacks = [];
     data.balance = '';
+  } else {
+    data.router = '';
+    data.jev = null;
   }
   const method = idx !== '' ? 'PUT' : 'POST';
   const url = ruleURL(idx !== '' ? idx : null);

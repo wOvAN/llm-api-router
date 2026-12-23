@@ -55,7 +55,7 @@ const jevMaxResponse = 1 << 20
 // override, timeout bounds the whole exchange, ctx cancels it (client disconnect
 // included).
 func AskJev(ctx context.Context, baseURL, apiKey, model string, state any, images []string, questions map[string]JevQuestion, proxyURL string, insecureTLS bool, caCert string, timeout time.Duration) (*JevResponse, error) {
-	endpoint := strings.TrimRight(baseURL, "/")
+	endpoint := strings.TrimRight(NormalizeBaseURL(baseURL), "/")
 	if !strings.HasSuffix(endpoint, "/v1") {
 		endpoint += "/v1"
 	}

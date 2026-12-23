@@ -83,6 +83,11 @@ type serverAttempt struct {
 	// contextWindow is what this backend declares it can fit (tokens); 0 =
 	// unknown, which gates nothing.
 	contextWindow int
+	// Jev candidate identity and the conversation pin to update after this
+	// attempt serves. Empty for static attempts and for decisions that must not
+	// replace an existing pin.
+	jevCandidate string
+	jevPinKey    string
 }
 
 // balanceRotation returns a balanced rule's attempt list starting on its next
@@ -387,7 +392,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 	// tool schemas: the material a real tokenizer would charge for). LiteLLM
 	// calls the provider's real count_tokens first; a stdlib-only router has no
 	// tokenizer, so the number is an estimate and X-Router-Count-Tokens says so.
-	if strings.Contains(req.URL.Path, "/count_tokens") {
+	if req.URL.Path == "/v1/messages/count_tokens" {
 		answer := fmt.Sprintf(`{"input_tokens":%d}`, len(body)/4)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Router-Count-Tokens", "estimate")
@@ -875,7 +880,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 						// as long as it asked for, not for the 5min default.
 						r.rateLimit.RecordFailure(srv.ID, pm.StatusCode,
 							time.Duration(pm.RetryAfterMs)*time.Millisecond)
-					} else {
+					} else if pm.StatusCode >= 200 && pm.StatusCode < 300 {
 						r.rateLimit.RecordSuccess(srv.ID)
 					}
 				}
@@ -892,6 +897,10 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 					// The conversation's next turn belongs to the backend that
 					// just cached its prefix.
 					r.stickyPut(pinKey, srv.ID)
+				}
+				if attempt.jevPinKey != "" && pm.StatusCode < 400 {
+					// A fallback may serve a different candidate than the decision picked.
+					r.jevStickyPut(attempt.jevPinKey, attempt.jevCandidate)
 				}
 				r.record(req, requestStart, model, targetModel, srv.ID, *pm, pm.StatusCode, pm.ErrorBody, wasFallback, apiType, jev, meta)
 				return
@@ -996,9 +1005,17 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			// one that served: a pool where one member is dying is invisible in
 			// the per-server stats otherwise (metrics.RecordAttempt).
 			if r.metrics != nil {
-				status := http.StatusBadGateway
-				if isBuffered {
+				status := 0
+				switch {
+				case isBuffered:
 					status = buffered.StatusCode
+				default:
+					// An SSE-form backend answer is still an HTTP answer, not a
+					// transport failure; keep its status class in the attempt row.
+					var streamAnswer *proxy.StreamErrorResponse
+					if errors.As(err, &streamAnswer) {
+						status = streamAnswer.StatusCode
+					}
 				}
 				r.metrics.RecordAttempt(srv.ID, status)
 			}
@@ -1409,7 +1426,7 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 			cw := rule.ContextWindow
 			if cw == 0 {
 				if rule.IsJev() {
-					for _, c := range rule.Jev.EnabledCandidates() {
+					for _, c := range jevPoolForRule(rule) {
 						w := c.ContextWindow
 						if w == 0 {
 							w = r.nativeWindow(req, c.ServerID, c.TargetModel)
@@ -1437,7 +1454,7 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 			if rule.IsJev() {
 				m["router"] = domain.RouterJev
 				pool := make([]string, 0, len(rule.Jev.Candidates))
-				for _, c := range rule.Jev.EnabledCandidates() {
+				for _, c := range jevPoolForRule(rule) {
 					if c.TargetModel != "" {
 						pool = append(pool, c.TargetModel)
 					}
@@ -1487,7 +1504,7 @@ func (r *Router) anyServerHealthy(rule *domain.RoutingRule) bool {
 	if rule.IsJev() {
 		// The decision server answers questions; the pool serves the request.
 		ids = ids[:0]
-		for _, c := range rule.Jev.EnabledCandidates() {
+		for _, c := range jevPoolForRule(rule) {
 			ids = append(ids, c.ServerID)
 		}
 	} else {

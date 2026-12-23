@@ -262,7 +262,7 @@ func toolArguments(raw json.RawMessage) any {
 		raw = []byte(s)
 	}
 	var input any
-	if json.Unmarshal(raw, &input) != nil {
+	if json.Unmarshal(raw, &input) != nil || input == nil {
 		return map[string]any{}
 	}
 	return input

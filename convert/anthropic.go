@@ -317,7 +317,7 @@ func systemText(raw json.RawMessage, drop func(string, string) error) (string, e
 	}
 	var blocks []aBlock
 	if json.Unmarshal(raw, &blocks) != nil {
-		return "", nil
+		return "", drop("system", "system must be a string or a list of text blocks")
 	}
 	parts := make([]string, 0, len(blocks))
 	dropped := false
@@ -437,7 +437,7 @@ func toolResultContent(b aBlock, drop func(string, string) error) (string, error
 	}
 	var blocks []aBlock
 	if json.Unmarshal(b.Content, &blocks) != nil {
-		return "", nil
+		return "", drop("tool_result", "tool result content must be a string or a list of text blocks")
 	}
 	parts := make([]string, 0, len(blocks))
 	for _, blk := range blocks {
