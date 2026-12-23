@@ -744,7 +744,7 @@ func TestProbeClientDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T
 	if err != nil {
 		t.Fatalf("Do: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusFound {
 		t.Errorf("status = %d, want the backend's 302", resp.StatusCode)
 	}

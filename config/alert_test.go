@@ -300,7 +300,7 @@ func TestWebhookAlerterDoesNotFollowRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Do: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusTemporaryRedirect {
 		t.Errorf("status = %d, want the original 307", resp.StatusCode)
 	}

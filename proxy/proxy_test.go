@@ -1943,7 +1943,7 @@ func TestStreamProxyDoesNotBufferPartialRetryableErrorBody(t *testing.T) {
 			t.Errorf("Hijack: %v", err)
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = rw.WriteString("HTTP/1.1 500 Internal Server Error\r\n" +
 			"Content-Length: 10000\r\nContent-Type: text/plain\r\n\r\nshort")
 		_ = rw.Flush()
