@@ -51,6 +51,38 @@ func TestHandleCountTokensAnsweredLocally(t *testing.T) {
 	}
 }
 
+func TestHandleCountTokensOnlyMatchesExactEndpoint(t *testing.T) {
+	var hits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"gpt-4","choices":[{"finish_reason":"stop"}]}`))
+	}))
+	defer backend.Close()
+
+	r, store, _, _ := newTestRouter(t)
+	addTestRoute(t, store, "gpt-4", backend.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions/count_tokens",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("backend hits = %d, want 1 (a non-endpoint path must be routed)", got)
+	}
+	if got := w.Result().StatusCode; got != http.StatusOK {
+		t.Fatalf("status = %d, want 200", got)
+	}
+	if got := w.Header().Get("X-Router-Count-Tokens"); got != "" {
+		t.Fatalf("X-Router-Count-Tokens = %q, want empty for a routed request", got)
+	}
+}
+
 // The router answering is not the request disappearing: Claude Code fires these in
 // bursts, so the most frequent caller in the room would otherwise be invisible in
 // the metrics, the summary tables and active_requests.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -717,6 +718,95 @@ func TestGetConfigDeepCopiesReferenceFields(t *testing.T) {
 	}
 }
 
+func TestServerWriteDoesNotAliasProxyEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(*Store, *domain.Server) error
+	}{
+		{name: "add", write: func(s *Store, srv *domain.Server) error { return s.AddServer(srv) }},
+		{name: "update", write: func(s *Store, srv *domain.Server) error {
+			if err := s.AddServer(&domain.Server{ID: "s1", URL: "http://old"}); err != nil {
+				return err
+			}
+			return s.UpdateServer("s1", srv)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newEmptyStore(t)
+			enabled := true
+			srv := &domain.Server{ID: "s1", URL: "http://a", ProxyEnabled: &enabled}
+			if err := tc.write(s, srv); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			enabled = false
+			stored, ok := s.GetServer("s1")
+			if !ok || stored.ProxyEnabled == nil || !*stored.ProxyEnabled {
+				t.Fatal("stored server shares ProxyEnabled with the caller")
+			}
+		})
+	}
+}
+
+func TestCloneRuleDoesNotAliasBooleanPointers(t *testing.T) {
+	fallbackEnabled := false
+	candidateEnabled := false
+	vision := true
+	rule := &domain.RoutingRule{
+		Fallbacks: []domain.FallbackEntry{{Enabled: &fallbackEnabled}},
+		Jev: &domain.JevRouter{Candidates: []domain.JevCandidate{{
+			Enabled: &candidateEnabled, Vision: &vision,
+		}}},
+	}
+	got := cloneRule(rule)
+	*got.Fallbacks[0].Enabled = true
+	*got.Jev.Candidates[0].Enabled = true
+	*got.Jev.Candidates[0].Vision = false
+	if fallbackEnabled || candidateEnabled || !vision {
+		t.Fatal("cloneRule shares boolean pointers with the source rule")
+	}
+}
+
+func TestFailedSaveRestoresLiveConfig(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Store) error
+	}{
+		{
+			name: "server",
+			mutate: func(s *Store) error {
+				return s.AddServer(&domain.Server{ID: "new", URL: "http://new"})
+			},
+		},
+		{
+			name: "rule",
+			mutate: func(s *Store) error {
+				return s.AddRule(&domain.RoutingRule{IncomingModels: []string{"new"}, Enabled: true})
+			},
+		},
+		{
+			name: "profile",
+			mutate: func(s *Store) error {
+				return s.RenameProfile("default", "renamed")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newEmptyStore(t)
+			before := s.GetConfig()
+			s.filepath = filepath.Join(t.TempDir(), "missing", "config.json")
+
+			if err := tt.mutate(s); err == nil {
+				t.Fatal("mutation succeeded despite an unwritable config path")
+			}
+			if after := s.GetConfig(); !reflect.DeepEqual(after, before) {
+				t.Fatalf("failed save changed live config:\nbefore: %+v\nafter:  %+v", before, after)
+			}
+		})
+	}
+}
+
 func newEmptyStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
@@ -879,6 +969,29 @@ func TestSaveKeepsBackup(t *testing.T) {
 	}
 	if !strings.Contains(string(prev), `"s1"`) || strings.Contains(string(prev), `"s2"`) {
 		t.Fatalf("backup holds the current config, not the previous one: %s", prev)
+	}
+}
+
+func TestSaveUsesPrivateFilePermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.AddServer(&domain.Server{ID: "s1", Name: "one", URL: "http://a", APIKey: "k1"}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	if err := store.AddServer(&domain.Server{ID: "s2", Name: "two", URL: "http://b"}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	for _, file := range []string{path, path + ".bak"} {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatalf("stat %s: %v", file, err)
+		}
+		if got := info.Mode().Perm(); got != 0600 {
+			t.Errorf("%s mode = %04o, want 0600", file, got)
+		}
 	}
 }
 

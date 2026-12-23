@@ -113,6 +113,7 @@ func (s *Store) updateSummary(key string, m domain.RequestMetric, measured bool)
 		sum.FallbackCount++
 	}
 	if measured {
+		sum.MeasuredRequests++
 		sum.LatencyMsBuckets = domain.AddLatencyBucket(sum.LatencyMsBuckets, m.LatencyMs)
 		sum.TTFBMsBuckets = domain.AddLatencyBucket(sum.TTFBMsBuckets, m.TTFBMs)
 		sum.LatencyMsSum += m.LatencyMs
@@ -125,8 +126,8 @@ func (s *Store) updateSummary(key string, m domain.RequestMetric, measured bool)
 			sum.MaxLatencyMs = m.LatencyMs
 		}
 
-		sum.AvgLatencyMs = (sum.AvgLatencyMs*float64(sum.TotalRequests-1) + float64(m.LatencyMs)) / float64(sum.TotalRequests)
-		sum.AvgTTFBMs = (sum.AvgTTFBMs*float64(sum.TotalRequests-1) + float64(m.TTFBMs)) / float64(sum.TotalRequests)
+		sum.AvgLatencyMs = (sum.AvgLatencyMs*float64(sum.MeasuredRequests-1) + float64(m.LatencyMs)) / float64(sum.MeasuredRequests)
+		sum.AvgTTFBMs = (sum.AvgTTFBMs*float64(sum.MeasuredRequests-1) + float64(m.TTFBMs)) / float64(sum.MeasuredRequests)
 	}
 	sum.TotalBytes += m.ResponseSize
 
@@ -151,10 +152,12 @@ func (s *Store) updateSummary(key string, m domain.RequestMetric, measured bool)
 	sum.TotalReasoningTok += m.ReasoningTokens
 	sum.TotalCacheCreationTok += m.CacheCreationTokens
 
-	if m.PrefillTokPerSec > 0 {
+	// A native rate can arrive with no usage object at all (zero token counts):
+	// a zero denominator would produce NaN, which encoding/json can not write.
+	if m.PrefillTokPerSec > 0 && sum.TotalPromptTok > 0 {
 		sum.AvgPrefillTokSec = (sum.AvgPrefillTokSec*float64(sum.TotalPromptTok-m.PromptTokens) + m.PrefillTokPerSec*float64(m.PromptTokens)) / float64(sum.TotalPromptTok)
 	}
-	if m.DecodeTokPerSec > 0 {
+	if m.DecodeTokPerSec > 0 && sum.TotalCompleteTok > 0 {
 		sum.AvgDecodeTokSec = (sum.AvgDecodeTokSec*float64(sum.TotalCompleteTok-m.CompletionTokens) + m.DecodeTokPerSec*float64(m.CompletionTokens)) / float64(sum.TotalCompleteTok)
 	}
 }

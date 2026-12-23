@@ -87,19 +87,35 @@ func transportFor(proxyURL string, headerTimeout time.Duration, insecureTLS bool
 // headerTimeoutTransports caches one transport per (proxy URL, header bound).
 var headerTimeoutTransports sync.Map
 
+// proxyURLForLog strips userinfo: a proxy URL carries credentials as routinely
+// as a webhook carries a token, and the URL must never reach a log line or an
+// error text.
+func proxyURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<unparseable>"
+	}
+	u.User = nil
+	return u.String()
+}
+
 // TransportFor returns the transport for requests that go through proxyURL
 // ("" = direct connection). The proxy URL may omit the scheme (http assumed)
 // and embed credentials (http://user:pass@host:port). Supported schemes:
-// http, https, socks5, socks5h, socks4, socks4a (the latter via
-// golang.org/x/net/proxy). Transport is per proxy, not per server: servers
-// sharing a proxy share its connection pool.
+// http, https, socks5, socks5h (golang.org/x/net/proxy has no SOCKS4).
+// Transport is per proxy, not per server: servers sharing a proxy share its
+// connection pool.
 //
 // insecureTLS buys a backend whose certificate can not be verified - a local
 // llama.cpp/vLLM box with a self-signed one - by skipping verification for that
 // server only; caCert names a PEM bundle that DOES sign it (a private CA), which
 // is verified as usual on top of the system pool. Both are properties of the
-// BACKEND's certificate, so they apply to the origin handshake and never to a
-// proxy's own. insecureTLS wins when both are set.
+// BACKEND's certificate. Go's http.Transport has no separate TLS config for an
+// HTTPS proxy's own handshake, so the same config covers it too: with
+// insecure_tls a verifying proxy connection is skipped as well, and a custom CA
+// replaces the system roots there. The warning at construction says so; an
+// operator who needs a verified HTTPS proxy must not set either flag for that
+// server. insecureTLS wins when both are set.
 func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundTripper, error) {
 	if proxyURL == "" && !insecureTLS && caCert == "" {
 		return upstreamTransport, nil
@@ -113,7 +129,7 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		}
 		parsed, err := url.Parse(raw)
 		if err != nil || parsed.Host == "" {
-			return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
+			return nil, fmt.Errorf("invalid proxy URL %q", proxyURLForLog(proxyURL))
 		}
 		// Cached per normalized URL, so proxies differing only in spelling share
 		// one connection pool.
@@ -139,13 +155,18 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		}
 	}
 	if u != nil {
+		if u.Scheme == "https" && (insecureTLS || caCert != "") {
+			// Go's http.Transport reuses TLSClientConfig for the proxy's own
+			// handshake too; see the TransportFor comment.
+			log.Warnf("[proxy] HTTPS proxy with a backend TLS policy (insecure_tls/tls_ca_cert): the policy also covers the proxy's own certificate handshake")
+		}
 		switch u.Scheme {
 		case "http", "https":
 			tr.Proxy = http.ProxyURL(u)
-		default: // socks5, socks5h, socks4, socks4a
+		default: // socks5, socks5h
 			dialer, err := xproxy.FromURL(u, xproxy.Direct)
 			if err != nil {
-				return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
+				return nil, fmt.Errorf("invalid proxy URL %q: %v", proxyURLForLog(proxyURL), err)
 			}
 			// Route every dial (plain and TLS) through the SOCKS tunnel; the
 			// transport performs the TLS handshake itself over the returned conn.
@@ -637,16 +658,24 @@ func (m *metricsWriter) Flush() {
 	}
 }
 
+// maxBufferedBodyBytes bounds the tail of the response body kept for usage
+// extraction and error-body capture.
+const maxBufferedBodyBytes = 256 * 1024
+
 func (m *metricsWriter) Write(data []byte) (int, error) {
 	if m.firstWrite.IsZero() {
 		m.firstWrite = time.Now()
 	}
-	if m.bodyBuffer.Len()+len(data) > 256*1024 {
-		keep := 256*1024 - len(data)
-		if keep > 0 {
-			m.bodyBuffer.Next(keep)
-		} else {
+	if m.bodyBuffer.Len()+len(data) > maxBufferedBodyBytes {
+		// Keep the LAST maxBufferedBodyBytes: usage and native timings sit at the
+		// end of the body. The trim is total-minus-cap, not cap-minus-chunk.
+		excess := m.bodyBuffer.Len() + len(data) - maxBufferedBodyBytes
+		if excess >= m.bodyBuffer.Len() {
+			// The single chunk alone exceeds the cap: keep its tail only.
 			m.bodyBuffer.Reset()
+			data = data[len(data)-maxBufferedBodyBytes:]
+		} else {
+			m.bodyBuffer.Next(excess)
 		}
 	}
 	m.bodyBuffer.Write(data)
@@ -881,7 +910,7 @@ func rewriteModelInResponse(data []byte, oldModel, newModel string) ([]byte, str
 		return data, ""
 	}
 	log.Debugf("modelRewrite: replaced %d occurrence(s) of %q → %q", n, oldModel, newModel)
-	return result, ""
+	return result, oldModel
 }
 
 // replaceAnyModelValue replaces any "model":"X" with "model":"newModel".
@@ -1165,6 +1194,18 @@ func newLoopDetector(w http.ResponseWriter, ctx context.Context, anthropic bool)
 	}
 }
 
+// WriteHeader records that the response has started. Without it d.written
+// would stay false after a normal response, and a loop detected later would
+// call sendLoopError's WriteHeader(500): a second WriteHeader, which net/http
+// ignores on the wire while metricsWriter records the second status.
+func (d *loopDetector) WriteHeader(code int) {
+	if d.written {
+		return
+	}
+	d.written = true
+	d.ResponseWriter.WriteHeader(code)
+}
+
 func (d *loopDetector) Write(data []byte) (int, error) {
 	if d.detected {
 		return 0, fmt.Errorf("stream loop detected: backend is repeating content")
@@ -1205,6 +1246,7 @@ func (d *loopDetector) Write(data []byte) (int, error) {
 		}
 	}
 
+	d.written = true // the response has started; a later loop frame is appended
 	return d.ResponseWriter.Write(data)
 }
 
@@ -1252,7 +1294,10 @@ func (d *loopDetector) sendLoopError() error {
 		h := d.Header()
 		h.Set("Content-Type", "text/event-stream")
 		h.Set("Cache-Control", "no-cache")
-		d.WriteHeader(http.StatusInternalServerError)
+		// Below d.WriteHeader on purpose: d.written is already true, and this is
+		// the one place a header may still be written (detection before any
+		// normal write).
+		d.ResponseWriter.WriteHeader(http.StatusInternalServerError)
 	}
 
 	_, err := d.ResponseWriter.Write([]byte(event))
@@ -1536,11 +1581,16 @@ func looksLikeStreamFrameBody(body []byte) bool {
 // Mid-stream errors (backend disconnects after headers are sent) are detected
 // and returned as *MidStreamError. The client receives an error event appended
 // to the stream, but fallback is not possible because headers are already sent.
-func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http.Request, w http.ResponseWriter, targetModel, originalModel string, rh *RouterHeaders, strip bool, ping []byte) (*ProxyMetrics, error) {
-	rawURL := targetURL
+// NormalizeBaseURL applies the router's default scheme to a backend base URL.
+func NormalizeBaseURL(rawURL string) string {
 	if !strings.Contains(rawURL, "://") {
-		rawURL = "https://" + rawURL
+		return "https://" + rawURL
 	}
+	return rawURL
+}
+
+func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http.Request, w http.ResponseWriter, targetModel, originalModel string, rh *RouterHeaders, strip bool, ping []byte) (*ProxyMetrics, error) {
+	rawURL := NormalizeBaseURL(targetURL)
 
 	target, err := url.Parse(rawURL)
 	if err != nil {
@@ -1776,6 +1826,15 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 
 	// Copy response headers
 	headers := ld.Header()
+	// Copy response headers. The upstream does not author the router's own
+	// namespace: a backend, or a chained router in front of one, can set
+	// X-Router-* itself, and maps.Copy would overwrite the authoritative values
+	// SetRouterHeaders and router.Handle wrote into this same map.
+	for k := range upstreamResp.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-router-") {
+			upstreamResp.Header.Del(k)
+		}
+	}
 	maps.Copy(headers, upstreamResp.Header)
 	// The response body may be rewritten (model names change the byte length),
 	// so drop length/framing headers and let Go compute correct chunked framing.
@@ -1788,7 +1847,9 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 	// frames (Anthropic "event: ping" or OpenAI comment); wait signals use a
 	// custom `router_wait` event that SDKs ignore but that keeps the TCP read
 	// side alive.
-	isStream := strings.Contains(upstreamResp.Header.Get("Content-Type"), "text/event-stream")
+	contentType := upstreamResp.Header.Get("Content-Type")
+	isStream := strings.Contains(contentType, "text/event-stream")
+	isJSON := strings.Contains(contentType, "application/json")
 	if ka != nil && isStream {
 		ka.Start()
 	}
@@ -1889,9 +1950,11 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 					m.BackendModel = mrw.capturedModel
 					return &m, ctx.Err()
 				}
+				// The status header has already gone out, so this write failure is
+				// also mid-stream: retrying would append a second response.
 				m := mw.metrics()
 				m.BackendModel = mrw.capturedModel
-				return &m, fmt.Errorf("write to client: %w", writeErr)
+				return &m, &MidStreamError{Err: fmt.Errorf("write to client: %w", writeErr), Written: m.ResponseSize}
 			}
 			// Flush after every chunk so the client receives each SSE event as it
 			// is produced (proper relay behavior), instead of net/http's 4KB-buffered
@@ -1909,9 +1972,13 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 				m.BackendModel = mrw.capturedModel
 				return &m, ctx.Err()
 			}
-			// Send error event to the client (protocol-appropriate frame)
+			// Send an error event only where the client can parse one. Binary and
+			// other raw bodies must keep their original bytes; JSON retains the
+			// existing buffered-answer behavior.
 			tw.passthrough()
-			sendMidStreamError(ld, readErr, strings.Contains(req.URL.Path, "/messages"))
+			if isStream || isJSON {
+				sendMidStreamError(ld, readErr, strings.Contains(req.URL.Path, "/messages"))
+			}
 			m := mw.metrics()
 			m.BackendModel = mrw.capturedModel
 			return &m, &MidStreamError{Err: readErr, Written: m.ResponseSize}

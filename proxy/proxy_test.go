@@ -602,8 +602,8 @@ func TestExtractUsageFromStream(t *testing.T) {
 		if pm.CompletionTokens != 20 {
 			t.Errorf("CompletionTokens = %d, want 20", pm.CompletionTokens)
 		}
-		if pm.TotalTokens != 0 {
-			t.Errorf("TotalTokens = %d, want 0 (streaming doesn't compute total)", pm.TotalTokens)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (the stream's own total_tokens)", pm.TotalTokens)
 		}
 	})
 
@@ -1442,6 +1442,36 @@ func (w *testResponseWriter) WriteHeader(code int) {
 	w.headerCalled = true
 }
 
+type failingWriteResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingWriteResponseWriter) Header() http.Header  { return w.header }
+func (w *failingWriteResponseWriter) WriteHeader(code int) { w.status = code }
+func (w *failingWriteResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client write failed")
+}
+
+func TestStreamProxyClientWriteErrorIsMidStream(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m"}`))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Body = io.NopCloser(req.Body)
+	w := &failingWriteResponseWriter{header: make(http.Header)}
+	_, err := StreamProxy(context.Background(), backend.URL, "", req, w, "m", "m", nil, false, nil)
+	if w.status != http.StatusOK {
+		t.Fatalf("response status = %d, want 200 before the client write failure", w.status)
+	}
+	if _, ok := errors.AsType[*MidStreamError](err); !ok {
+		t.Fatalf("client write error after headers = %v, want *MidStreamError", err)
+	}
+}
+
 func TestMidStreamError(t *testing.T) {
 	// Simulate a backend that sends some data, then disconnects mid-stream
 	primaryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1623,6 +1653,9 @@ func TestStreamProxyAnthropicRewrite(t *testing.T) {
 	}
 	if pm.StatusCode != 200 {
 		t.Fatalf("status = %d, want 200", pm.StatusCode)
+	}
+	if pm.BackendModel != backendModel {
+		t.Errorf("backend model = %q, want %q before response rewriting", pm.BackendModel, backendModel)
 	}
 
 	// Check the response has the client's model name
@@ -2378,6 +2411,31 @@ func TestStreamProxyMidStreamErrorDeliversBufferedJSON(t *testing.T) {
 	}
 }
 
+func TestStreamProxyMidStreamErrorDoesNotCorruptAudio(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write([]byte("RIFF....")) //nolint:errcheck
+		w.(http.Flusher).Flush()
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"tts"}`))
+	req.Body = io.NopCloser(req.Body)
+	w := httptest.NewRecorder()
+	_, err := StreamProxy(req.Context(), backend.URL, "key", req, w, "tts", "tts", nil, false, nil)
+	if _, ok := errors.AsType[*MidStreamError](err); !ok {
+		t.Fatalf("a broken audio response must remain a mid-stream error, got %v", err)
+	}
+	if body := w.Body.String(); body != "RIFF...." {
+		t.Fatalf("audio response was corrupted: %q", body)
+	}
+}
+
 // A non-streamed answer past MaxTranslatedBody is relayed untranslated — and
 // relayed COMPLETELY: the chunk that crossed the threshold must ride out with the
 // prefix it follows, and so must everything after it.
@@ -2609,4 +2667,162 @@ func TestStreamProxyForwardsNonRetryableStatuses(t *testing.T) {
 		}
 		backend.Close()
 	}
+}
+
+func TestExtractUsageTotalTokensFallback(t *testing.T) {
+	t.Run("stream reports the backend's total_tokens", func(t *testing.T) {
+		body := []byte("data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n")
+		pm := extractUsageFromStream(body)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (the stream's own total_tokens)", pm.TotalTokens)
+		}
+	})
+	t.Run("stream without total_tokens sums prompt and completion", func(t *testing.T) {
+		// Several backends (llama.cpp Anthropic spelling among them) report
+		// input/output tokens and no total. The quota tracker charges
+		// pm.TotalTokens, so a zero here means free generations.
+		body := []byte("data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n")
+		pm := extractUsageFromStream(body)
+		if pm.TotalTokens != 30 {
+			t.Errorf("TotalTokens = %d, want 30 (prompt + completion)", pm.TotalTokens)
+		}
+	})
+	t.Run("JSON without total_tokens sums input and output", func(t *testing.T) {
+		pm := extractUsageFromJSON([]byte(`{"usage":{"input_tokens":7,"output_tokens":5},"choices":[]}`))
+		if pm.TotalTokens != 12 {
+			t.Errorf("TotalTokens = %d, want 12 (input + output)", pm.TotalTokens)
+		}
+	})
+}
+
+// A backend (or a chained router in front of one) must not author the
+// router's own response namespace: maps.Copy of the upstream headers used to
+// overwrite the authoritative values SetRouterHeaders and router.Handle wrote
+// into the same map.
+func TestStreamProxyUpstreamCannotForgeRouterHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Router-Server", "forged")
+		w.Header().Set("x-router-attempts", "9/9")
+		w.Header().Set("X-Router-Retries", "7")
+		w.Header().Set("X-Router-Request-Id", "forged")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"gpt-4"}`))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	rec := httptest.NewRecorder()
+	// router.Handle writes the request id before the proxy runs.
+	rec.Header().Set("X-Router-Request-Id", "req-1")
+	rh := &RouterHeaders{ServerID: "real", ServerName: "Real", Attempts: "1/1", RequestID: "req-1"}
+	if _, err := StreamProxy(context.Background(), backend.URL, "", req, rec, "gpt-4", "gpt-4", rh, false, nil); err != nil {
+		t.Fatalf("StreamProxy: %v", err)
+	}
+	for k, want := range map[string]string{
+		"X-Router-Server":      "real",
+		"X-Router-Server-Name": "Real",
+		"X-Router-Attempts":    "1/1",
+		"X-Router-Retries":     "0",
+		"X-Router-Request-Id":  "req-1",
+		"X-Request-Id":         "req-1",
+	} {
+		if got := rec.Header().Get(k); got != want {
+			t.Errorf("%s = %q, want %q (the upstream must not author router headers)", k, got, want)
+		}
+	}
+}
+
+func TestTransportForErrorsDoNotLeakProxyCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:secret@",
+		"socks4://user:secret@proxy.example:1080",
+	} {
+		_, err := TransportFor(raw, false, "")
+		if err == nil {
+			t.Fatalf("TransportFor(%q): want an error", raw)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("error for %q leaks the proxy password: %v", raw, err)
+		}
+	}
+}
+
+// headerCountingWriter records every WriteHeader call: a second one after the
+// response has started is a bug (net/http keeps the first status on the wire
+// while metricsWriter would record the second).
+type headerCountingWriter struct {
+	header   http.Header
+	statuses []int
+	body     bytes.Buffer
+}
+
+func (w *headerCountingWriter) Header() http.Header  { return w.header }
+func (w *headerCountingWriter) WriteHeader(code int) { w.statuses = append(w.statuses, code) }
+func (w *headerCountingWriter) Write(p []byte) (int, error) {
+	return w.body.Write(p)
+}
+
+func TestLoopDetectorNeverWritesHeaderTwice(t *testing.T) {
+	event := "data: {\"choices\":[{\"delta\":{\"content\":\"repeated-content\"}}]}\n\n"
+	t.Run("normal response then loop", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		ld.WriteHeader(http.StatusOK)
+		for range loopDetectionWindow {
+			_, _ = ld.Write([]byte(event)) // the detection error on the last chunk is expected
+		}
+		if len(w.statuses) != 1 || w.statuses[0] != http.StatusOK {
+			t.Errorf("WriteHeader calls = %v, want a single 200 (the loop frame is appended, not re-headed)", w.statuses)
+		}
+	})
+	t.Run("loop after an implicit 200", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		for range loopDetectionWindow {
+			_, _ = ld.Write([]byte(event))
+		}
+		if len(w.statuses) != 0 {
+			t.Errorf("WriteHeader calls = %v, want none (the response already started as 200)", w.statuses)
+		}
+	})
+	t.Run("loop detected within the first write", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		var bulk strings.Builder
+		for range loopDetectionWindow {
+			bulk.WriteString(event)
+		}
+		_, _ = ld.Write([]byte(bulk.String()))
+		if len(w.statuses) != 1 || w.statuses[0] != http.StatusInternalServerError {
+			t.Errorf("WriteHeader calls = %v, want a single 500 (nothing was sent before detection)", w.statuses)
+		}
+	})
+}
+
+func TestMetricsWriterKeepsTailWindow(t *testing.T) {
+	const cap = 256 * 1024
+	newWriter := func() *metricsWriter {
+		return newMetricsWriter(httptest.NewRecorder(), time.Now())
+	}
+	t.Run("two chunks keep exactly the last cap bytes", func(t *testing.T) {
+		mw := newWriter()
+		defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+		_, _ = mw.Write(bytes.Repeat([]byte("a"), 200*1024))
+		_, _ = mw.Write(bytes.Repeat([]byte("b"), 100*1024))
+		got := mw.bodyBuffer.Bytes()
+		if len(got) != cap {
+			t.Fatalf("buffer len = %d, want %d (the last cap bytes)", len(got), cap)
+		}
+		if got[0] != 'a' || got[156*1024] != 'b' {
+			t.Errorf("buffer is not the tail window: first=%q at 156KiB=%q", got[0], got[156*1024])
+		}
+	})
+	t.Run("a single chunk over the cap keeps its tail", func(t *testing.T) {
+		mw := newWriter()
+		defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+		_, _ = mw.Write(bytes.Repeat([]byte("c"), 300*1024))
+		if got := mw.bodyBuffer.Bytes(); len(got) != cap {
+			t.Errorf("buffer len = %d, want %d", len(got), cap)
+		}
+	})
 }

@@ -273,6 +273,22 @@ func ResponsesToChat(body []byte, o Options) ([]byte, []string, error) {
 			if text != "" {
 				sys = append(sys, text)
 			}
+			dropped := false
+			for _, part := range parts {
+				p, _ := part.(map[string]any)
+				if p["type"] == "text" {
+					if s, _ := p["text"].(string); s != "" {
+						sys = append(sys, s)
+					}
+					continue
+				}
+				if !dropped {
+					if err := drop("system", "system content includes a non-text part"); err != nil {
+						return nil, nil, err
+					}
+					dropped = true
+				}
+			}
 			continue
 		}
 		flush()
@@ -571,15 +587,26 @@ func chatReasoningEffort(raw json.RawMessage, drop func(string, string) error) (
 		return s, nil
 	}
 	var obj struct {
-		Effort  string `json:"effort"`
-		Summary string `json:"summary"`
+		Effort  string          `json:"effort"`
+		Summary json.RawMessage `json:"summary"`
 	}
 	if json.Unmarshal(raw, &obj) != nil {
 		return "", drop("reasoning", "reasoning is neither a string nor an object")
 	}
-	if obj.Summary != "" {
-		if err := drop("reasoning.summary", "chat streams no reasoning summary"); err != nil {
-			return "", err
+	if len(obj.Summary) > 0 && string(obj.Summary) != "null" {
+		present := true
+		var summaryString string
+		var summaryParts []json.RawMessage
+		switch {
+		case json.Unmarshal(obj.Summary, &summaryString) == nil:
+			present = summaryString != ""
+		case json.Unmarshal(obj.Summary, &summaryParts) == nil:
+			present = len(summaryParts) > 0
+		}
+		if present {
+			if err := drop("reasoning.summary", "chat streams no reasoning summary"); err != nil {
+				return "", err
+			}
 		}
 	}
 	return obj.Effort, nil

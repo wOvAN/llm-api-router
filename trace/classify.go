@@ -156,7 +156,14 @@ func valueEnd(body []byte, start int) int {
 	}
 	switch body[start] {
 	case '"':
-		return skipJSONString(body, start) - 1
+		end := skipJSONString(body, start)
+		if end-1 > start && body[end-1] == '"' {
+			return end - 1 // exclude the closing quote
+		}
+		// Unterminated string: the value runs to the end of the body. A malformed
+		// client body must yield best-effort features, never a start > end span
+		// (jsonKeyIsTrue would slice out of range and panic on the request path).
+		return end
 	case '{', '[':
 		depth := 0
 		for i := start; i < len(body); i++ {

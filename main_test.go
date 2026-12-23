@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -141,6 +142,13 @@ func TestGUIRuleFormPreservesUnmanagedFields(t *testing.T) {
 	rows := funcBody(t, src, "function mergeRows(rows, previous)")
 	if !strings.Contains(rows, "p.server_id === row.server_id") {
 		t.Error("mergeRows aligns rows by position, so reordering a pool shifts convert/context_window")
+	}
+}
+
+func TestGUIStaticRuleClearsJev(t *testing.T) {
+	save := funcBody(t, guiSource(t), "async function saveRule()")
+	if !strings.Contains(save, "data.router = ''") || !strings.Contains(save, "data.jev = null") {
+		t.Error("saveRule's static branch leaves the previous jev config merged back into the rule")
 	}
 }
 
@@ -645,8 +653,8 @@ func TestRoutedEndpointsCarryClientMiddlewares(t *testing.T) {
 			t.Errorf("main.go no longer routes %s through the wrapped handler", route)
 		}
 	}
-	for _, mw := range []string{"e.limiter = config.NewInboundLimiter(s.Inbound)",
-		"h = e.limiter.Middleware(h)", "h = config.NewCORS(s.CORS).Middleware(h)"} {
+	for _, mw := range []string{"limiter := config.NewInboundLimiter(s.Inbound)",
+		"h = limiter.Middleware(h)", "e.limiter.Store(limiter)", "h = config.NewCORS(s.CORS).Middleware(h)"} {
 		if !strings.Contains(source, mw) {
 			t.Errorf("main.go lost a client-edge middleware: %s", mw)
 		}
@@ -726,6 +734,40 @@ func TestClientEdgeFollowsConfigReload(t *testing.T) {
 	}
 }
 
+func TestClientEdgeDeniedConcurrentWithRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"servers":{},"profiles":[{"id":"default","name":"default","rules":[]}],` +
+		`"active_profile_id":"default","settings":{"inbound":{"rps":1,"burst":1}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := config.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	edge := newClientEdge(store, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			edge.Rebuild()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			_ = edge.Denied()
+		}
+	}()
+	close(start)
+	wg.Wait()
+}
+
 // The probe and the failure tracker read their knobs from the config, at startup
 // and on every reload: a backend that does not serve /v1/models reads as an outage
 // until the path is fixed, and a flaky-but-recovering GPU is benched for the
@@ -755,6 +797,50 @@ func TestRuntimeSettingsApplyFromConfig(t *testing.T) {
 	// the tracker exposes: the interval moved off the 30s constructor value.
 	if !health.ProbeConfigured("/ready", 3*time.Second, 7*time.Second) {
 		t.Error("settings.health did not reach the tracker (path /ready, 3s probe, 7s interval)")
+	}
+}
+
+func TestRuntimeSettingsReloadRestoresDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeSettings := func(settings string) {
+		t.Helper()
+		body := `{"servers":{},"profiles":[{"id":"default","name":"default","rules":[]}],` +
+			`"active_profile_id":"default","settings":` + settings + `}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+	}
+	writeSettings(`{"health":{"interval_seconds":7,"timeout_seconds":3,"path":"/ready"},` +
+		`"limiter":{"allowed_fails":1,"cooldown_seconds":2}}`)
+
+	store, err := config.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	health := config.NewHealthTracker(store, 30*time.Second, nil)
+	limiter := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
+	applyRuntimeSettings(store, health, limiter)
+
+	writeSettings(`{"health":{},"limiter":{}}`)
+	if err := store.Load(); err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	applyRuntimeSettings(store, health, limiter)
+
+	if !health.ProbeConfigured("/v1/models", 5*time.Second, 30*time.Second) {
+		t.Error("zero health settings did not restore the probe defaults")
+	}
+
+	limiter.RecordFailure("reset", 500)
+	if _, _, ok := limiter.Cooldown("reset"); ok {
+		t.Error("zero limiter settings kept the custom threshold instead of restoring 5 failures")
+	}
+	for i := 1; i < 5; i++ {
+		limiter.RecordFailure("reset", 500)
+	}
+	remaining := limiter.CooldownRemaining("reset")
+	if remaining <= 4*time.Minute || remaining > 5*time.Minute {
+		t.Errorf("zero limiter settings did not restore the 5m cooldown: remaining %v", remaining)
 	}
 }
 
@@ -938,4 +1024,17 @@ func attrValues(shell string) []string {
 		}
 	}
 	return out
+}
+
+// The servers table renders api_types and the tail of api_key into innerHTML:
+// both come from the admin write path, and an unescaped value is stored XSS
+// in the operator's own console.
+func TestGUIServerTableEscapesAPIKeyAndTypes(t *testing.T) {
+	src := guiSource(t)
+	if !strings.Contains(src, `<span class="tag ${cls}">${esc(t)}</span>`) {
+		t.Error("api_types tag is rendered without esc()")
+	}
+	if !strings.Contains(src, "esc('••••' + s.api_key.slice(-4))") {
+		t.Error("api_key suffix is interpolated into innerHTML without esc()")
+	}
 }

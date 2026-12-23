@@ -294,7 +294,16 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 			} `json:"status"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdminBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to read server response: "+err.Error())
+		return
+	}
+	if len(body) > maxAdminBodyBytes {
+		writeError(w, http.StatusBadGateway, "server returned too large a models response")
+		return
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to parse response: "+err.Error())
 		return
 	}

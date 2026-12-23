@@ -180,10 +180,7 @@ func ModelsURL(srv *domain.Server) string {
 
 // probeURL joins a server's base URL and a probe path, applying the /v1 dedup.
 func probeURL(srv *domain.Server, path string) string {
-	rawURL := srv.GetURLForAPIType(domain.APITypeOpenAI)
-	if !strings.Contains(rawURL, "://") {
-		rawURL = "https://" + rawURL
-	}
+	rawURL := proxy.NormalizeBaseURL(srv.GetURLForAPIType(domain.APITypeOpenAI))
 	u := strings.TrimRight(rawURL, "/") + path
 	return strings.ReplaceAll(u, "/v1/v1", "/v1")
 }

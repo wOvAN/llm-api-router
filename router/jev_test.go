@@ -905,13 +905,16 @@ func TestJevAttemptsSticky(t *testing.T) {
 	addJevServers(t, store, decision.URL)
 	rule := jevRule(decision.URL, 0.3, 0) // default tier 0 = s0/haiku
 
-	// A user turn with text gets a decision; it pins the conversation.
+	// A user turn with text gets a decision. The router pins the candidate
+	// that served it after a successful attempt; seed that result here because
+	// this test calls the decision planner directly.
 	body := []byte(`{"model":"auto","prompt_cache_key":"sess-1","messages":[{"role":"user","content":"design a migration"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
 	attempts, out := r.jevAttempts(req, rule, body, "auto")
 	if out.Reason != "jev" || calls != 1 || len(attempts) == 0 || attempts[0].server.ID != "s2" {
 		t.Fatalf("user turn: reason = %q calls = %d first = %v, want jev s2 with one call", out.Reason, calls, attemptIDs(attempts))
 	}
+	r.jevStickyPut("auto\x00"+conversationKey(req, body), "opus")
 
 	// A tool-continuation turn of the same conversation reuses the decision:
 	// no decision call, the pinned candidate first.
@@ -931,6 +934,7 @@ func TestJevAttemptsSticky(t *testing.T) {
 	if _, out = r.jevAttempts(req, rule, body, "auto"); out.Reason != "jev" || calls != 2 {
 		t.Fatalf("metadata user turn: reason = %q calls = %d, want jev with a call", out.Reason, calls)
 	}
+	r.jevStickyPut("auto\x00"+conversationKey(req, body), "opus")
 	body = []byte(`{"model":"auto","metadata":{"user_id":"{\"session_id\":\"s-9\"}"},"messages":[{"role":"user","content":[{"type":"tool_result","content":"ok"}]}]}`)
 	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
 	if _, out = r.jevAttempts(req, rule, body, "auto"); out.Reason != "sticky" || calls != 2 {
@@ -951,6 +955,183 @@ func TestJevAttemptsSticky(t *testing.T) {
 	req.Header.Set("X-Router-Jev", "off")
 	if _, out = r.jevAttempts(req, rule, body, "auto"); out.Reason != "off" {
 		t.Errorf("header off: reason = %q, want off", out.Reason)
+	}
+}
+
+func TestJevAttemptsWithoutUsableDecisionPreservesPin(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		off        bool
+		wantReason string
+	}{
+		{name: "explicit bypass", off: true, wantReason: "off"},
+		{name: "decision unavailable", wantReason: "unavailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, store, _ := jevTestRouter(t)
+			calls := 0
+			decision := jevDecision(t, `{"answers":{"model":{"type":"choice","choice":"opus","confidence":0.9}}}`, &calls)
+			addJevServers(t, store, decision.URL)
+			if !tt.off {
+				decision.Close()
+			}
+			rule := jevRule(decision.URL, 0.3, 0)
+			body := []byte(`{"model":"auto","prompt_cache_key":"sess-pin","messages":[{"role":"user","content":"hello"}]}`)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
+			key := "auto\x00" + conversationKey(req, body)
+			r.jevStickyPut(key, "opus")
+			if tt.off {
+				req.Header.Set("X-Router-Jev", "off")
+			}
+
+			_, out := r.jevAttempts(req, rule, body, "auto")
+			if out.Reason != tt.wantReason {
+				t.Fatalf("reason = %q, want %q", out.Reason, tt.wantReason)
+			}
+			if got := r.jevStickyGet(key); got != "opus" {
+				t.Errorf("sticky pin = %q, want previous opus", got)
+			}
+		})
+	}
+}
+
+func TestHandleJevPinsCandidateThatServed(t *testing.T) {
+	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"model":{"type":"choice","choice":"haiku","confidence":0.9}}}`))
+	}))
+	defer decision.Close()
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"dead"}`))
+	}))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"sonnet","choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer backup.Close()
+
+	r, store, _ := jevTestRouter(t)
+	for _, srv := range []*domain.Server{
+		{ID: "decision", Name: "decision", URL: decision.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+		{ID: "s0", Name: "s0", URL: primary.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+		{ID: "s1", Name: "s1", URL: backup.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+	} {
+		if err := store.AddServer(srv); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+	}
+	rule := &domain.RoutingRule{
+		IncomingModels: []string{"auto"},
+		Router:         domain.RouterJev,
+		Enabled:        true,
+		NumRetries:     -1,
+		Jev: &domain.JevRouter{
+			ServerID:    "decision",
+			Model:       "laya",
+			DefaultTier: 0,
+			Candidates: []domain.JevCandidate{
+				{ServerID: "s0", TargetModel: "haiku", Tier: 0},
+				{ServerID: "s1", TargetModel: "sonnet", Tier: 1},
+			},
+		},
+	}
+	if err := store.AddRule(rule); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	body := []byte(`{"model":"auto","prompt_cache_key":"sess-fallback","messages":[{"role":"user","content":"hello"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
+	req.Header.Set("X-Router-Retries", "0")
+	key := "auto\x00" + conversationKey(req, body)
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Result().StatusCode, w.Body.String())
+	}
+	if got := r.jevStickyGet(key); got != "sonnet" {
+		t.Errorf("sticky pin = %q, want the candidate that served (sonnet)", got)
+	}
+}
+
+func TestJevInheritedTargetAcrossPoolAndListing(t *testing.T) {
+	var decisionBody map[string]any
+	decision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &decisionBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"model":{"type":"choice","choice":"sonnet","confidence":0.9}}}`))
+	}))
+	defer decision.Close()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"voice","task":"tts"},{"id":"sonnet"}]}`))
+	}))
+	defer backend.Close()
+
+	r, store, _ := jevTestRouter(t)
+	for _, srv := range []*domain.Server{
+		{ID: "decision", Name: "decision", URL: decision.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+		{ID: "s0", Name: "s0", URL: backend.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+		{ID: "s1", Name: "s1", URL: backend.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}},
+	} {
+		if err := store.AddServer(srv); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+	}
+	rule := jevRule(decision.URL, 0.3, 0)
+	rule.TargetModel = "voice"
+	rule.Jev.Candidates = []domain.JevCandidate{
+		{ServerID: "s0", Tier: 0},
+		{ServerID: "s1", TargetModel: "sonnet", Tier: 1},
+	}
+	if err := store.AddRule(rule); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	body := []byte(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
+	_, out := r.jevAttempts(req, rule, body, "auto")
+	if out.Reason != "jev" {
+		t.Fatalf("reason = %q, want jev", out.Reason)
+	}
+	state, _ := decisionBody["state"].(map[string]any)
+	env, _ := state["environment"].(map[string]any)
+	models, _ := env["available_models"].([]any)
+	if len(models) != 1 || models[0] != "sonnet" {
+		t.Errorf("decision pool = %v, want only the text candidate sonnet", models)
+	}
+
+	lw := httptest.NewRecorder()
+	r.listModels(lw, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	var listing struct {
+		Data []struct {
+			Models []string `json:"models"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(lw.Body).Decode(&listing); err != nil {
+		t.Fatalf("decode models listing: %v", err)
+	}
+	if len(listing.Data) != 1 {
+		t.Fatalf("listing data = %+v, want one rule", listing.Data)
+	}
+	foundVoice := false
+	for _, model := range listing.Data[0].Models {
+		if model == "voice" {
+			foundVoice = true
+		}
+	}
+	if !foundVoice {
+		t.Errorf("listing pool = %v, want inherited target voice", listing.Data[0].Models)
 	}
 }
 

@@ -722,6 +722,27 @@ func TestHandleFailedAttemptCountsAgainstItsServer(t *testing.T) {
 	}
 }
 
+func TestHandleTransportAttemptUsesTransportStatusClass(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	dead.Close()
+
+	r, store, ms, _ := newTestRouter(t)
+	addTestRoute(t, store, "m", dead.URL)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if got := w.Result().StatusCode; got != http.StatusBadGateway {
+		t.Fatalf("response status = %d, want 502", got)
+	}
+
+	sum := ms.Summaries()["server:s1"]
+	if got := sum.StatusClassCount["transport"]; got != 1 {
+		t.Errorf("transport attempts = %d, want 1; status classes = %+v", got, sum.StatusClassCount)
+	}
+}
+
 func TestHandleTTSBinaryPassthrough(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if answerProbe(w, r) {
@@ -2020,6 +2041,33 @@ func TestRateLimit429ImmediateCooldownSkipsServer(t *testing.T) {
 	}
 }
 
+func TestHandleRedirectDoesNotClearRateLimitCooldown(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	r, store, _, _ := newTestRouter(t)
+	addTestRoute(t, store, "gpt-4", backend.URL)
+	rl := config.NewRateLimiter(5, 60*time.Second, 5*time.Minute)
+	r = New(store, r.metrics, nil, rl, nil, nil, nil)
+	rl.RecordFailure("s1", http.StatusTooManyRequests)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+	if got := w.Result().StatusCode; got != http.StatusFound {
+		t.Fatalf("status = %d, want 302", got)
+	}
+	if d := rl.CooldownRemaining("s1"); d <= 0 {
+		t.Fatal("a 3xx response cleared the backend cooldown")
+	}
+}
+
 func TestQuotaTPMBlocksRoutesToFallback(t *testing.T) {
 	// Primary exhausts its TPM quota on the first request; the second request
 	// must be routed to the fallback.
@@ -2774,5 +2822,53 @@ func TestHandleSelfSignedBackendWithInsecureTLSOrACACert(t *testing.T) {
 	}
 	if got := serve(domain.Server{ID: "s1", Name: "s1"}); got == http.StatusOK {
 		t.Error("the same backend must fail for a server that declares neither")
+	}
+}
+
+// A mid-stream error is a transport failure: the generation died after the
+// headers went out. Recording the upstream's HTTP 200 as the failure status
+// classifies it as a client 4xx (lenient threshold, double), so a dying
+// backend would need twice the failures to cool down.
+func TestMidStreamFailureCountsTowardServerCooldown(t *testing.T) {
+	var calls atomic.Int32
+	faulty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"))
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("response writer is not a hijacker")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("Hijack: %v", err)
+		}
+		_ = conn.Close()
+	}))
+	defer faulty.Close()
+
+	_, store, ms, ts := newTestRouter(t)
+	rl := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
+	r := New(store, ms, nil, rl, nil, ts, nil)
+
+	_ = store.AddServer(&domain.Server{ID: "faulty", Name: "Faulty", URL: faulty.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}})
+	_ = store.AddRule(&domain.RoutingRule{IncomingModels: []string{"test-model"},
+		TargetModel: "gpt-4", ServerID: "faulty", Enabled: true})
+
+	for range 5 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`))
+		r.Handle(httptest.NewRecorder(), req)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("backend calls = %d, want 5", calls.Load())
+	}
+	if d := rl.CooldownRemaining("faulty"); d <= 0 {
+		t.Error("no cooldown after 5 mid-stream transport failures: the upstream 200 was classified as a client failure")
 	}
 }

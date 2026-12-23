@@ -182,6 +182,45 @@ func TestMessagesToChatNonTextSystemBlock(t *testing.T) {
 	}
 }
 
+func TestMessagesToChatMalformedSystemAndToolResultAreReported(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		body  string
+		field string
+		note  string
+	}{
+		{
+			name:  "system",
+			body:  `{"model":"m","max_tokens":1,"system":123,"messages":[]}`,
+			field: "system",
+			note:  "system=dropped",
+		},
+		{
+			name:  "tool result",
+			body:  `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":123}]}]}`,
+			field: "tool_result",
+			note:  "tool_result=dropped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, field, ok := fieldErr(mustFail(t, tc.body), tc.field)
+			if !ok || code != CodeField {
+				t.Fatalf("malformed value: want refusal naming %s, got code=%q field=%q", tc.field, code, field)
+			}
+			out, notes, err := MessagesToChat([]byte(tc.body), Options{DropParams: true})
+			if err != nil {
+				t.Fatalf("drop_params: %v", err)
+			}
+			if len(out) == 0 {
+				t.Fatal("drop_params returned no body")
+			}
+			if len(notes) != 1 || notes[0] != tc.note {
+				t.Errorf("notes = %v, want [%s]", notes, tc.note)
+			}
+		})
+	}
+}
+
 func TestMessagesToChatImagesBecomeDataURLs(t *testing.T) {
 	in := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[
 		{"type":"text","text":"what is in this?"},

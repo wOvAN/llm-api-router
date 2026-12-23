@@ -83,6 +83,11 @@ type serverAttempt struct {
 	// contextWindow is what this backend declares it can fit (tokens); 0 =
 	// unknown, which gates nothing.
 	contextWindow int
+	// Jev candidate identity and the conversation pin to update after this
+	// attempt serves. Empty for static attempts and for decisions that must not
+	// replace an existing pin.
+	jevCandidate string
+	jevPinKey    string
 }
 
 // balanceRotation returns a balanced rule's attempt list starting on its next
@@ -387,7 +392,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 	// tool schemas: the material a real tokenizer would charge for). LiteLLM
 	// calls the provider's real count_tokens first; a stdlib-only router has no
 	// tokenizer, so the number is an estimate and X-Router-Count-Tokens says so.
-	if strings.Contains(req.URL.Path, "/count_tokens") {
+	if req.URL.Path == "/v1/messages/count_tokens" {
 		answer := fmt.Sprintf(`{"input_tokens":%d}`, len(body)/4)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Router-Count-Tokens", "estimate")
@@ -627,14 +632,6 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		// Skip quota-exceeded servers (TPM/RPM at limit; except the last attempt)
-		if r.quota != nil && !r.quota.Allow(srv.ID) && i < len(attempts)-1 {
-			tokens, reqs := r.quota.Usage(srv.ID)
-			log.Warnf("[%s] model=%q — skipping quota-exceeded server %s (tpm=%d rpm=%d, attempt %d/%d)",
-				req.URL.Path, model, srv.Name, tokens, reqs, i+1, len(attempts))
-			continue
-		}
-
 		// The dialect decision is per attempt: a fallback server and a jev
 		// candidate each declare their own capability, and a per-request header
 		// outranks the config.
@@ -723,6 +720,28 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 				log.Warnf("[%s] model=%q — skipping TPM-reserved server %s (attempt %d/%d)",
 					req.URL.Path, model, srv.Name, i+1, len(attempts))
 				continue
+			}
+		}
+
+		// Skip quota-exceeded servers (TPM/RPM at limit; except the last attempt).
+		// Admission sits after the dialect plan, the rewrite, the conversion and
+		// the TPM reservation on purpose: refusal and rewrite failures are local
+		// decisions, and a request nothing was sent for must not burn an RPM slot.
+		// Allow reserves the slot atomically with the check; a denied last attempt
+		// is sent anyway and records its slot unconditionally here.
+		if r.quota != nil {
+			admitted := r.quota.Allow(srv.ID)
+			if !admitted && i < len(attempts)-1 {
+				// The TPM reservation taken above goes back too: nothing was sent,
+				// and Complete is the only release the tracker has.
+				r.quota.Complete(srv.ID, reservedTokens, 0)
+				tokens, reqs := r.quota.Usage(srv.ID)
+				log.Warnf("[%s] model=%q — skipping quota-exceeded server %s (tpm=%d rpm=%d, attempt %d/%d)",
+					req.URL.Path, model, srv.Name, tokens, reqs, i+1, len(attempts))
+				continue
+			}
+			if !admitted {
+				r.quota.RecordRequest(srv.ID)
 			}
 		}
 
@@ -828,6 +847,11 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 		// settings.routing.max_fallbacks is a bound on the chain this request walks.
 		contacted++
 		for retry := 0; ; retry++ {
+			// The admission check above covered the first upstream call; every
+			// retry is another call the provider sees and costs another RPM slot.
+			if retry > 0 && r.quota != nil {
+				r.quota.RecordRequest(srv.ID)
+			}
 			// The upstream client consumes req.Body on each attempt; rebuild it
 			// so a retry sends a fresh body. GetBody travels with it: net/http
 			// replays a POST it failed to write on a stale pooled connection only
@@ -856,7 +880,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 						// as long as it asked for, not for the 5min default.
 						r.rateLimit.RecordFailure(srv.ID, pm.StatusCode,
 							time.Duration(pm.RetryAfterMs)*time.Millisecond)
-					} else {
+					} else if pm.StatusCode >= 200 && pm.StatusCode < 300 {
 						r.rateLimit.RecordSuccess(srv.ID)
 					}
 				}
@@ -873,6 +897,10 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 					// The conversation's next turn belongs to the backend that
 					// just cached its prefix.
 					r.stickyPut(pinKey, srv.ID)
+				}
+				if attempt.jevPinKey != "" && pm.StatusCode < 400 {
+					// A fallback may serve a different candidate than the decision picked.
+					r.jevStickyPut(attempt.jevPinKey, attempt.jevCandidate)
 				}
 				r.record(req, requestStart, model, targetModel, srv.ID, *pm, pm.StatusCode, pm.ErrorBody, wasFallback, apiType, jev, meta)
 				return
@@ -903,8 +931,12 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 					r.health.MarkUnhealthy(srv.ID)
 				}
 				if r.rateLimit != nil {
-					r.rateLimit.RecordFailure(srv.ID, pm.StatusCode,
-						time.Duration(pm.RetryAfterMs)*time.Millisecond)
+					// A mid-stream error is a transport failure: the generation
+					// died after the headers went out. The upstream's HTTP status
+					// (usually 200) is not the failure - classifying it as a
+					// client 4xx would bench the server at the lenient, double
+					// threshold.
+					r.rateLimit.RecordFailure(srv.ID, 0)
 				}
 				releaseQuota(int64(pm.TotalTokens))
 				log.Errorf("[%s] model=%q — mid-stream error on %s (attempt %d/%d): %v",
@@ -973,9 +1005,17 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 			// one that served: a pool where one member is dying is invisible in
 			// the per-server stats otherwise (metrics.RecordAttempt).
 			if r.metrics != nil {
-				status := http.StatusBadGateway
-				if isBuffered {
+				status := 0
+				switch {
+				case isBuffered:
 					status = buffered.StatusCode
+				default:
+					// An SSE-form backend answer is still an HTTP answer, not a
+					// transport failure; keep its status class in the attempt row.
+					var streamAnswer *proxy.StreamErrorResponse
+					if errors.As(err, &streamAnswer) {
+						status = streamAnswer.StatusCode
+					}
 				}
 				r.metrics.RecordAttempt(srv.ID, status)
 			}
@@ -1386,7 +1426,7 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 			cw := rule.ContextWindow
 			if cw == 0 {
 				if rule.IsJev() {
-					for _, c := range rule.Jev.EnabledCandidates() {
+					for _, c := range jevPoolForRule(rule) {
 						w := c.ContextWindow
 						if w == 0 {
 							w = r.nativeWindow(req, c.ServerID, c.TargetModel)
@@ -1414,7 +1454,7 @@ func (r *Router) listModels(w http.ResponseWriter, req *http.Request) {
 			if rule.IsJev() {
 				m["router"] = domain.RouterJev
 				pool := make([]string, 0, len(rule.Jev.Candidates))
-				for _, c := range rule.Jev.EnabledCandidates() {
+				for _, c := range jevPoolForRule(rule) {
 					if c.TargetModel != "" {
 						pool = append(pool, c.TargetModel)
 					}
@@ -1464,7 +1504,7 @@ func (r *Router) anyServerHealthy(rule *domain.RoutingRule) bool {
 	if rule.IsJev() {
 		// The decision server answers questions; the pool serves the request.
 		ids = ids[:0]
-		for _, c := range rule.Jev.EnabledCandidates() {
+		for _, c := range jevPoolForRule(rule) {
 			ids = append(ids, c.ServerID)
 		}
 	} else {
