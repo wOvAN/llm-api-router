@@ -658,16 +658,24 @@ func (m *metricsWriter) Flush() {
 	}
 }
 
+// maxBufferedBodyBytes bounds the tail of the response body kept for usage
+// extraction and error-body capture.
+const maxBufferedBodyBytes = 256 * 1024
+
 func (m *metricsWriter) Write(data []byte) (int, error) {
 	if m.firstWrite.IsZero() {
 		m.firstWrite = time.Now()
 	}
-	if m.bodyBuffer.Len()+len(data) > 256*1024 {
-		keep := 256*1024 - len(data)
-		if keep > 0 {
-			m.bodyBuffer.Next(keep)
-		} else {
+	if m.bodyBuffer.Len()+len(data) > maxBufferedBodyBytes {
+		// Keep the LAST maxBufferedBodyBytes: usage and native timings sit at the
+		// end of the body. The trim is total-minus-cap, not cap-minus-chunk.
+		excess := m.bodyBuffer.Len() + len(data) - maxBufferedBodyBytes
+		if excess >= m.bodyBuffer.Len() {
+			// The single chunk alone exceeds the cap: keep its tail only.
 			m.bodyBuffer.Reset()
+			data = data[len(data)-maxBufferedBodyBytes:]
+		} else {
+			m.bodyBuffer.Next(excess)
 		}
 	}
 	m.bodyBuffer.Write(data)
@@ -1186,6 +1194,18 @@ func newLoopDetector(w http.ResponseWriter, ctx context.Context, anthropic bool)
 	}
 }
 
+// WriteHeader records that the response has started. Without it d.written
+// would stay false after a normal response, and a loop detected later would
+// call sendLoopError's WriteHeader(500): a second WriteHeader, which net/http
+// ignores on the wire while metricsWriter records the second status.
+func (d *loopDetector) WriteHeader(code int) {
+	if d.written {
+		return
+	}
+	d.written = true
+	d.ResponseWriter.WriteHeader(code)
+}
+
 func (d *loopDetector) Write(data []byte) (int, error) {
 	if d.detected {
 		return 0, fmt.Errorf("stream loop detected: backend is repeating content")
@@ -1226,6 +1246,7 @@ func (d *loopDetector) Write(data []byte) (int, error) {
 		}
 	}
 
+	d.written = true // the response has started; a later loop frame is appended
 	return d.ResponseWriter.Write(data)
 }
 
@@ -1273,7 +1294,10 @@ func (d *loopDetector) sendLoopError() error {
 		h := d.Header()
 		h.Set("Content-Type", "text/event-stream")
 		h.Set("Cache-Control", "no-cache")
-		d.WriteHeader(http.StatusInternalServerError)
+		// Below d.WriteHeader on purpose: d.written is already true, and this is
+		// the one place a header may still be written (detection before any
+		// normal write).
+		d.ResponseWriter.WriteHeader(http.StatusInternalServerError)
 	}
 
 	_, err := d.ResponseWriter.Write([]byte(event))

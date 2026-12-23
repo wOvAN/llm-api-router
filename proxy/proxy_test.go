@@ -2688,3 +2688,83 @@ func TestTransportForErrorsDoNotLeakProxyCredentials(t *testing.T) {
 		}
 	}
 }
+
+// headerCountingWriter records every WriteHeader call: a second one after the
+// response has started is a bug (net/http keeps the first status on the wire
+// while metricsWriter would record the second).
+type headerCountingWriter struct {
+	header   http.Header
+	statuses []int
+	body     bytes.Buffer
+}
+
+func (w *headerCountingWriter) Header() http.Header  { return w.header }
+func (w *headerCountingWriter) WriteHeader(code int) { w.statuses = append(w.statuses, code) }
+func (w *headerCountingWriter) Write(p []byte) (int, error) {
+	return w.body.Write(p)
+}
+
+func TestLoopDetectorNeverWritesHeaderTwice(t *testing.T) {
+	event := "data: {\"choices\":[{\"delta\":{\"content\":\"repeated-content\"}}]}\n\n"
+	t.Run("normal response then loop", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		ld.WriteHeader(http.StatusOK)
+		for range loopDetectionWindow {
+			_, _ = ld.Write([]byte(event)) // the detection error on the last chunk is expected
+		}
+		if len(w.statuses) != 1 || w.statuses[0] != http.StatusOK {
+			t.Errorf("WriteHeader calls = %v, want a single 200 (the loop frame is appended, not re-headed)", w.statuses)
+		}
+	})
+	t.Run("loop after an implicit 200", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		for range loopDetectionWindow {
+			_, _ = ld.Write([]byte(event))
+		}
+		if len(w.statuses) != 0 {
+			t.Errorf("WriteHeader calls = %v, want none (the response already started as 200)", w.statuses)
+		}
+	})
+	t.Run("loop detected within the first write", func(t *testing.T) {
+		w := &headerCountingWriter{header: http.Header{}}
+		ld := newLoopDetector(w, context.Background(), false)
+		var bulk strings.Builder
+		for range loopDetectionWindow {
+			bulk.WriteString(event)
+		}
+		_, _ = ld.Write([]byte(bulk.String()))
+		if len(w.statuses) != 1 || w.statuses[0] != http.StatusInternalServerError {
+			t.Errorf("WriteHeader calls = %v, want a single 500 (nothing was sent before detection)", w.statuses)
+		}
+	})
+}
+
+func TestMetricsWriterKeepsTailWindow(t *testing.T) {
+	const cap = 256 * 1024
+	newWriter := func() *metricsWriter {
+		return newMetricsWriter(httptest.NewRecorder(), time.Now())
+	}
+	t.Run("two chunks keep exactly the last cap bytes", func(t *testing.T) {
+		mw := newWriter()
+		defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+		_, _ = mw.Write(bytes.Repeat([]byte("a"), 200*1024))
+		_, _ = mw.Write(bytes.Repeat([]byte("b"), 100*1024))
+		got := mw.bodyBuffer.Bytes()
+		if len(got) != cap {
+			t.Fatalf("buffer len = %d, want %d (the last cap bytes)", len(got), cap)
+		}
+		if got[0] != 'a' || got[156*1024] != 'b' {
+			t.Errorf("buffer is not the tail window: first=%q at 156KiB=%q", got[0], got[156*1024])
+		}
+	})
+	t.Run("a single chunk over the cap keeps its tail", func(t *testing.T) {
+		mw := newWriter()
+		defer bufPool.Put(mw.bodyBuffer) //nolint:errcheck
+		_, _ = mw.Write(bytes.Repeat([]byte("c"), 300*1024))
+		if got := mw.bodyBuffer.Bytes(); len(got) != cap {
+			t.Errorf("buffer len = %d, want %d", len(got), cap)
+		}
+	})
+}

@@ -77,16 +77,21 @@ type RequestMetric struct {
 
 // Summary aggregates metrics for a group (by model, server, etc.).
 type Summary struct {
-	TotalRequests  int     `json:"total_requests"`
-	SuccessCount   int     `json:"success_count"`
-	ErrorCount     int     `json:"error_count"`
-	FallbackCount  int     `json:"fallback_count"`
-	AvgLatencyMs   float64 `json:"avg_latency_ms"`
-	MinLatencyMs   int64   `json:"min_latency_ms"`
-	MaxLatencyMs   int64   `json:"max_latency_ms"`
-	AvgTTFBMs      float64 `json:"avg_ttfb_ms"`
-	TotalBytes     int64   `json:"total_bytes"`
-	TotalPromptTok int     `json:"total_prompt_tokens"`
+	TotalRequests int `json:"total_requests"`
+	// MeasuredRequests counts the samples that entered the latency averages.
+	// A failed attempt (RecordAttempt) charges counts and status classes only,
+	// so TotalRequests is not the average's denominator. Internal bookkeeping,
+	// not serialized.
+	MeasuredRequests int     `json:"-"`
+	SuccessCount     int     `json:"success_count"`
+	ErrorCount       int     `json:"error_count"`
+	FallbackCount    int     `json:"fallback_count"`
+	AvgLatencyMs     float64 `json:"avg_latency_ms"`
+	MinLatencyMs     int64   `json:"min_latency_ms"`
+	MaxLatencyMs     int64   `json:"max_latency_ms"`
+	AvgTTFBMs        float64 `json:"avg_ttfb_ms"`
+	TotalBytes       int64   `json:"total_bytes"`
+	TotalPromptTok   int     `json:"total_prompt_tokens"`
 	// TotalInputTok is the whole input context of the group — the cache-hit
 	// denominator. OpenAI's prompt_tokens already contains its cached tokens,
 	// Anthropic's input_tokens does not, so the two conventions can not be

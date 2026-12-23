@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -498,4 +500,34 @@ func keys(m map[string]domain.Summary) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+func TestSummaryNativeRateWithZeroTokensDoesNotProduceNaN(t *testing.T) {
+	// Native timings can carry a rate with no usage object at all: zero token
+	// counts next to a positive rate must not divide by a zero denominator.
+	s := New(100)
+	s.Add(domain.RequestMetric{Model: "m", ServerID: "s1", StatusCode: 200,
+		NativePromptTokPerSec: 100, NativeDecodeTokPerSec: 50})
+	sum := s.summaries["m"]
+	if math.IsNaN(sum.AvgPrefillTokSec) || math.IsNaN(sum.AvgDecodeTokSec) {
+		t.Errorf("NaN rates: prefill=%v decode=%v", sum.AvgPrefillTokSec, sum.AvgDecodeTokSec)
+	}
+	if _, err := json.Marshal(sum); err != nil {
+		t.Errorf("summary is not JSON-serializable: %v", err)
+	}
+}
+
+func TestRecordAttemptDoesNotDiluteAverageLatency(t *testing.T) {
+	// A failed attempt charges counts and status classes only; it has no
+	// latency sample, so it must not enter the average's denominator.
+	s := New(100)
+	s.RecordAttempt("s1", 502)
+	s.Add(domain.RequestMetric{Model: "m", ServerID: "s1", StatusCode: 200, LatencyMs: 100, TTFBMs: 50})
+	sum := s.summaries["server:s1"]
+	if sum.AvgLatencyMs != 100 {
+		t.Errorf("AvgLatencyMs = %v, want 100 (a failed attempt carries no latency sample)", sum.AvgLatencyMs)
+	}
+	if sum.AvgTTFBMs != 50 {
+		t.Errorf("AvgTTFBMs = %v, want 50", sum.AvgTTFBMs)
+	}
 }

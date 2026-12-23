@@ -2776,3 +2776,51 @@ func TestHandleSelfSignedBackendWithInsecureTLSOrACACert(t *testing.T) {
 		t.Error("the same backend must fail for a server that declares neither")
 	}
 }
+
+// A mid-stream error is a transport failure: the generation died after the
+// headers went out. Recording the upstream's HTTP 200 as the failure status
+// classifies it as a client 4xx (lenient threshold, double), so a dying
+// backend would need twice the failures to cool down.
+func TestMidStreamFailureCountsTowardServerCooldown(t *testing.T) {
+	var calls atomic.Int32
+	faulty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answerProbe(w, r) {
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"))
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("response writer is not a hijacker")
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("Hijack: %v", err)
+		}
+		_ = conn.Close()
+	}))
+	defer faulty.Close()
+
+	r, store, ms, ts := newTestRouter(t)
+	rl := config.NewRateLimiter(5, time.Minute, 5*time.Minute)
+	r = New(store, ms, nil, rl, nil, ts, nil)
+
+	_ = store.AddServer(&domain.Server{ID: "faulty", Name: "Faulty", URL: faulty.URL,
+		APITypes: []domain.APIType{domain.APITypeOpenAI}})
+	_ = store.AddRule(&domain.RoutingRule{IncomingModels: []string{"test-model"},
+		TargetModel: "gpt-4", ServerID: "faulty", Enabled: true})
+
+	for range 5 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`))
+		r.Handle(httptest.NewRecorder(), req)
+	}
+	if calls.Load() != 5 {
+		t.Fatalf("backend calls = %d, want 5", calls.Load())
+	}
+	if d := rl.CooldownRemaining("faulty"); d <= 0 {
+		t.Error("no cooldown after 5 mid-stream transport failures: the upstream 200 was classified as a client failure")
+	}
+}

@@ -922,8 +922,12 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 					r.health.MarkUnhealthy(srv.ID)
 				}
 				if r.rateLimit != nil {
-					r.rateLimit.RecordFailure(srv.ID, pm.StatusCode,
-						time.Duration(pm.RetryAfterMs)*time.Millisecond)
+					// A mid-stream error is a transport failure: the generation
+					// died after the headers went out. The upstream's HTTP status
+					// (usually 200) is not the failure - classifying it as a
+					// client 4xx would bench the server at the lenient, double
+					// threshold.
+					r.rateLimit.RecordFailure(srv.ID, 0)
 				}
 				releaseQuota(int64(pm.TotalTokens))
 				log.Errorf("[%s] model=%q — mid-stream error on %s (attempt %d/%d): %v",
