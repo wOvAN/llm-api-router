@@ -215,13 +215,6 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 			out.Reason = "unavailable"
 			break
 		}
-		ans, ok := resp.Answer(jevQuestionName)
-		if !ok {
-			out.Reason = "unavailable"
-			break
-		}
-		out.Choice = ans.Choice
-		out.Confidence = ans.Confidence
 		out.InputTokens = resp.InputTokens
 		out.OutputTokens = resp.OutputTokens
 		out.Scores = jevScoresSummary(resp)
@@ -235,6 +228,13 @@ func (r *Router) jevAttempts(req *http.Request, rule *domain.RoutingRule, body [
 				return nil, out
 			}
 		}
+		ans, ok := resp.Answer(jevQuestionName)
+		if !ok {
+			out.Reason = "unavailable"
+			break
+		}
+		out.Choice = ans.Choice
+		out.Confidence = ans.Confidence
 		choice = slices.Index(ids, ans.Choice)
 		if choice < 0 {
 			log.Warnf("jev decision for %q: unknown choice %q", requested, ans.Choice)
@@ -399,20 +399,28 @@ func (r *Router) resolveVisionPool(ctx context.Context, pool []domain.JevCandida
 // jevTierIndex returns the pool index at exactly tier, preferring the nearest
 // tier above it, then below (never silently hand a hard task to a weaker model).
 func jevTierIndex(pool []domain.JevCandidate, tier int) int {
-	best, bestDist := 0, -1
+	above, below := -1, -1
 	for i, c := range pool {
 		if c.Tier == tier {
 			return i
 		}
-		dist := abs(c.Tier - tier)
 		if c.Tier > tier {
-			dist *= 2 // stepping down costs more than stepping up
+			if above < 0 || c.Tier < pool[above].Tier {
+				above = i
+			}
+			continue
 		}
-		if bestDist < 0 || dist < bestDist {
-			best, bestDist = i, dist
+		if below < 0 || c.Tier > pool[below].Tier {
+			below = i
 		}
 	}
-	return best
+	if above >= 0 {
+		return above
+	}
+	if below >= 0 {
+		return below
+	}
+	return 0
 }
 
 // jevNearestIndex returns the pool index with the highest tier at or below
@@ -430,25 +438,16 @@ func jevNearestIndex(pool []domain.JevCandidate, ceiling int) int {
 	return jevTierIndex(pool, ceiling)
 }
 
-func abs(n int) int {
-	if n < 0 {
-		return -n
-	}
-	return n
-}
-
 // jevTruncate caps the decision-model request text, rune-safe.
 func jevTruncate(text string, maxChars int) string {
 	if maxChars <= 0 {
 		maxChars = jevDefaultStateChars
 	}
-	if len(text) > maxChars {
-		text = text[:maxChars]
-		for !utf8.ValidString(text) {
-			text = text[:len(text)-1]
-		}
+	if utf8.RuneCountInString(text) <= maxChars {
+		return text
 	}
-	return text
+	runes := []rune(text)
+	return string(runes[:maxChars])
 }
 
 // jevState builds the decision model's input: the request text, the session

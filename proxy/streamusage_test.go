@@ -164,6 +164,20 @@ func TestUsageStripperSplitFrames(t *testing.T) {
 	}
 }
 
+func TestUsageStripperStripsUnterminatedUsageArtifact(t *testing.T) {
+	rec := httptest.NewRecorder()
+	st := newSSERelay(rec, true)
+
+	if _, err := st.Write([]byte(`data: {"choices":[],"usage":{"prompt_tokens":1}}`)); err != nil {
+		t.Fatal(err)
+	}
+	st.finish()
+
+	if strings.Contains(rec.Body.String(), "usage") {
+		t.Fatalf("unterminated usage artifact reached the client: %q", rec.Body.String())
+	}
+}
+
 func TestUsageStripperDroppedCounting(t *testing.T) {
 	rec := httptest.NewRecorder()
 	st := newSSERelay(rec, true)

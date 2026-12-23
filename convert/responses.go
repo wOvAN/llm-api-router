@@ -325,7 +325,7 @@ func ResponsesToChat(body []byte, o Options) ([]byte, []string, error) {
 			}
 			seen[tl.Name] = true
 			fn := map[string]any{"name": tl.Name, "description": tl.Description}
-			if len(tl.Parameters) > 0 {
+			if len(tl.Parameters) > 0 && !isJSONNull(tl.Parameters) {
 				fn["parameters"] = tl.Parameters
 			}
 			if tl.Strict != nil {
@@ -629,7 +629,7 @@ func textFormat(raw json.RawMessage) json.RawMessage {
 // and everything else — `allowed_tools`, `custom`, the hosted choices — through the
 // loss policy.
 func chatToolChoiceResponses(raw json.RawMessage, drop func(string, string) error) (any, error) {
-	if len(raw) == 0 || string(raw) == "null" {
+	if len(raw) == 0 || isJSONNull(raw) {
 		return nil, nil
 	}
 	var s string

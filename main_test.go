@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -142,6 +144,46 @@ func TestGUIRuleFormPreservesUnmanagedFields(t *testing.T) {
 	rows := funcBody(t, src, "function mergeRows(rows, previous)")
 	if !strings.Contains(rows, "p.server_id === row.server_id") {
 		t.Error("mergeRows aligns rows by position, so reordering a pool shifts convert/context_window")
+	}
+}
+
+func TestGUIMergeRowsConsumesDuplicateMatchesOnce(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not available for the GUI behavior test")
+	}
+	merge := funcBody(t, guiSource(t), "function mergeRows(rows, previous)") + "\n}"
+	script := merge + `
+const previous = [
+  {server_id: 'a', convert: 'first-a'},
+  {server_id: 'b', convert: 'b'},
+  {server_id: 'a', convert: 'second-a'}
+];
+const rows = [
+  {server_id: 'a', target_model: 'new-a-first'},
+  {server_id: 'a', target_model: 'new-a-second'},
+  {server_id: 'b', target_model: 'new-b'}
+];
+process.stdout.write(JSON.stringify(mergeRows(rows, previous)));
+`
+	output, err := exec.Command(node, "-e", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run mergeRows: %v\n%s", err, output)
+	}
+	var got []struct {
+		Convert string `json:"convert"`
+	}
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("decode mergeRows output: %v\n%s", err, output)
+	}
+	want := []string{"first-a", "second-a", "b"}
+	if len(got) != len(want) {
+		t.Fatalf("merged rows = %d, want %d: %s", len(got), len(want), output)
+	}
+	for i := range want {
+		if got[i].Convert != want[i] {
+			t.Errorf("row %d convert = %q, want %q; duplicate ids must consume distinct stored rows: %s", i, got[i].Convert, want[i], output)
+		}
 	}
 }
 

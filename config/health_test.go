@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"llm-api-router/domain"
+	"llm-api-router/pkg/log"
 )
 
 func newHealthStore(t *testing.T, url string) *Store {
@@ -108,6 +110,59 @@ func TestHealthProbeSendsBothAuthHeaders(t *testing.T) {
 
 // The other side of the same gate: a probe that gets no HTTP answer at all is an
 // outage, and must stay down.
+func TestHealthProbeDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T) {
+	redirected := make(chan http.Header, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	store := newHealthStore(t, backend.URL)
+	srv, _ := store.GetServer("s1")
+	srv.APIKey = "secret"
+	tt := NewHealthTracker(store, time.Hour, nil)
+	tt.MarkUnhealthy("s1")
+	tt.checkAll()
+
+	select {
+	case h := <-redirected:
+		t.Errorf("cross-origin redirect followed; x-api-key=%q", h.Get("x-api-key"))
+	default:
+	}
+}
+
+func TestCustomHealthProbeDoesNotOverwriteCapabilities(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte("ready"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	}))
+	defer backend.Close()
+
+	store := newHealthStore(t, backend.URL)
+	caps := NewCapabilitiesCache()
+	caps.Observe("s1", []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	tt := NewHealthTracker(store, time.Hour, caps)
+	tt.SetProbe("/health", 2*time.Second)
+	tt.MarkUnhealthy("s1")
+	tt.checkAll()
+
+	srv, _ := store.GetServer("s1")
+	if vision, known := caps.Vision(context.Background(), srv, "chat"); !known || !vision {
+		t.Errorf("Vision(chat) = %v,%v, want the earlier model listing to survive", vision, known)
+	}
+}
+
 func TestHealthProbeMarksUnreachableServerDown(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -124,6 +179,32 @@ func TestHealthProbeMarksUnreachableServerDown(t *testing.T) {
 
 	if tt.IsHealthy("s1") {
 		t.Error("a server that refuses connections must stay unhealthy")
+	}
+}
+
+func TestHealthProbeErrorLogRedactsURLCredentials(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	rawURL := dead.URL
+	dead.Close()
+	rawURL = strings.Replace(rawURL, "http://", "http://usersecret:passwordsecret@", 1) + "/v1?token=querysecret"
+
+	var logs lockedLogBuffer
+	prev := log.Default()
+	log.SetDefault(log.New(&logs, log.LevelDebug))
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	tt := NewHealthTracker(newHealthStore(t, rawURL), time.Hour, nil)
+	tt.MarkUnhealthy("s1")
+	tt.checkAll()
+
+	out := logs.String()
+	if !strings.Contains(out, "probe failed") {
+		t.Fatalf("the failed probe was not logged: %s", out)
+	}
+	for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("health probe log exposes URL credential %q: %s", secret, out)
+		}
 	}
 }
 

@@ -70,6 +70,23 @@ func TestAddServer(t *testing.T) {
 	}
 }
 
+func TestAddServerStartsHealthy(t *testing.T) {
+	h, store, _ := newTestHandler(t)
+	health := config.NewHealthTracker(store, time.Hour, nil)
+	h.health = health
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/servers",
+		strings.NewReader(`{"id":"s1","name":"Test","url":"http://localhost:8080"}`))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("got status %d, want 201", w.Code)
+	}
+	if !health.IsHealthy("s1") {
+		t.Error("a server added through the admin API must start healthy")
+	}
+}
+
 func TestAddServerDuplicate(t *testing.T) {
 	h, store, _ := newTestHandler(t)
 	_ = store.AddServer(&domain.Server{ID: "s1", URL: "http://localhost"})
@@ -700,6 +717,44 @@ func TestGetServerModelsRejectsOversizedBackendBody(t *testing.T) {
 	}
 }
 
+func TestProbeClientDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T) {
+	redirected := make(chan http.Header, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	client, err := probeClient(&domain.Server{URL: backend.URL})
+	if err != nil {
+		t.Fatalf("probeClient: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodGet, backend.URL+"/v1/models", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("x-api-key", "secret")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Errorf("status = %d, want the backend's 302", resp.StatusCode)
+	}
+	select {
+	case h := <-redirected:
+		t.Errorf("cross-origin redirect followed; x-api-key=%q", h.Get("x-api-key"))
+	default:
+	}
+}
+
 func TestTraceStartAndStop(t *testing.T) {
 	h, _, ts := newTestHandler(t)
 
@@ -990,6 +1045,61 @@ func TestAdminWritesAreLogged(t *testing.T) {
 	if strings.Count(out, "[admin]") != 1 {
 		t.Errorf("reads must not be audited, got:\n%s", out)
 	}
+}
+
+func TestAdminAddServerAuditOmitsServerURL(t *testing.T) {
+	h, _, _ := newTestHandler(t)
+	var buf bytes.Buffer
+	prev := log.Default()
+	log.SetDefault(log.New(&buf, log.LevelInfo))
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	body := `{"id":"s1","name":"private","url":"http://user:supersecret@private.example/v1?token=alsosecret"}`
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/servers", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("add server: %d %s", w.Code, w.Body.String())
+	}
+	out := buf.String()
+	for _, secret := range []string{"supersecret", "alsosecret", "private.example"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("audit log contains server URL material %q: %s", secret, out)
+		}
+	}
+}
+
+func TestAdminProbeErrorsRedactURLCredentials(t *testing.T) {
+	const rawURL = "http://usersecret:passwordsecret@backend.example/%zz?token=querysecret"
+	assertSafe := func(t *testing.T, body string) {
+		t.Helper()
+		for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+			if strings.Contains(body, secret) {
+				t.Errorf("admin probe response exposes URL credential %q: %s", secret, body)
+			}
+		}
+	}
+
+	t.Run("models", func(t *testing.T) {
+		h, store, _ := newTestHandler(t)
+		if err := store.AddServer(&domain.Server{ID: "s1", URL: rawURL}); err != nil {
+			t.Fatalf("AddServer: %v", err)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/api/servers/s1/models", nil))
+		assertSafe(t, w.Body.String())
+	})
+
+	t.Run("test", func(t *testing.T) {
+		h, _, _ := newTestHandler(t)
+		body := `{"id":"s2","url":"` + rawURL + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/servers/test", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		assertSafe(t, w.Body.String())
+	})
 }
 
 func TestAdminBodyOverCapIsRejected(t *testing.T) {

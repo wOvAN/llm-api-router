@@ -85,6 +85,33 @@ func TestAskJev(t *testing.T) {
 	}
 }
 
+func TestAskJevDoesNotFollowCrossOriginRedirectWithCredentials(t *testing.T) {
+	redirected := make(chan http.Header, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"model":{"type":"choice","choice":"haiku"}}}`))
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer backend.Close()
+
+	_, err := AskJev(context.Background(), backend.URL, "secret", "laya", nil, nil,
+		map[string]JevQuestion{"model": {Type: "choice"}}, "", false, "", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "302") {
+		t.Errorf("err = %v, want the backend's 302 response", err)
+	}
+	select {
+	case h := <-redirected:
+		t.Errorf("cross-origin redirect followed; x-api-key=%q", h.Get("x-api-key"))
+	default:
+	}
+}
+
 func TestAskJevDefaultsScheme(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -128,5 +155,20 @@ func TestAskJevEndpointError(t *testing.T) {
 		map[string]JevQuestion{"model": {Type: "choice"}}, "", false, "", time.Second)
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("err = %v, want a 404 endpoint error", err)
+	}
+}
+
+func TestAskJevBuildErrorRedactsURLCredentials(t *testing.T) {
+	_, err := AskJev(context.Background(),
+		"http://usersecret:passwordsecret@backend.example/%zz?token=querysecret",
+		"", "", nil, nil, map[string]JevQuestion{"model": {Type: "choice"}},
+		"", false, "", time.Second)
+	if err == nil {
+		t.Fatal("the malformed URL must return an error")
+	}
+	for _, secret := range []string{"usersecret", "passwordsecret", "querysecret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("Jev request error exposes URL credential %q: %v", secret, err)
+		}
 	}
 }

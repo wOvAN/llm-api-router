@@ -147,7 +147,10 @@ func (s *sseRelay) Flush() {
 // of the stream.
 func (s *sseRelay) finish() {
 	if len(s.pending) > 0 {
-		if _, err := s.ResponseWriter.Write(s.pending); err != nil {
+		frame := s.pending
+		if s.strip && isUsageArtifact(frame) {
+			s.dropped = true
+		} else if _, err := s.ResponseWriter.Write(frame); err != nil {
 			log.Errorf("sseRelay: failed to flush buffered SSE frames to client: %v", err)
 		}
 		s.pending = nil

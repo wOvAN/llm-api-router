@@ -175,7 +175,7 @@ func MessagesToChat(body []byte, o Options) ([]byte, []string, error) {
 			return nil, nil, err
 		}
 	}
-	if len(in.Thinking) > 0 {
+	if thinkingRequested(in.Thinking) {
 		// Anthropic signs its thinking blocks; a signature can not be reproduced
 		// from OpenAI reasoning text, so a multi-turn tool loop over a converted
 		// request loses the chain of thought. A reported drop, per the plan.
@@ -236,7 +236,7 @@ func MessagesToChat(body []byte, o Options) ([]byte, []string, error) {
 			}
 			seen[tl.Name] = true
 			fn := map[string]any{"name": tl.Name, "description": tl.Description}
-			if len(tl.InputSchema) > 0 {
+			if len(tl.InputSchema) > 0 && !isJSONNull(tl.InputSchema) {
 				fn["parameters"] = tl.InputSchema
 			}
 			tools = append(tools, map[string]any{"type": "function", "function": fn})
@@ -264,6 +264,16 @@ func MessagesToChat(body []byte, o Options) ([]byte, []string, error) {
 		return nil, nil, &Error{Code: CodeField, Field: "body", Msg: "encode: " + err.Error()}
 	}
 	return b, notes, nil
+}
+
+func thinkingRequested(raw json.RawMessage) bool {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return false
+	}
+	var thinking struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(raw, &thinking) != nil || thinking.Type != "disabled"
 }
 
 // maxChatToolNameBytes is Chat Completions' function-name cap. Anthropic allows
@@ -458,6 +468,9 @@ func toolResultContent(b aBlock, drop func(string, string) error) (string, error
 // leave the schema where the backend looks for a {name,schema,strict} object,
 // silently un-constraining the answer.
 func chatResponseFormat(raw json.RawMessage, drop func(string, string) error) (any, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil, nil
+	}
 	var of struct {
 		Type   string          `json:"type"`
 		Name   string          `json:"name"`
@@ -504,7 +517,7 @@ func chatResponseFormat(raw json.RawMessage, drop func(string, string) error) (a
 // value) goes through drop — refused by default, a reported drop under
 // drop_params — never a quiet vanish.
 func chatToolChoice(raw json.RawMessage, drop func(string, string) error) (any, *bool, error) {
-	if len(raw) == 0 {
+	if len(raw) == 0 || isJSONNull(raw) {
 		return nil, nil, nil
 	}
 	var s string

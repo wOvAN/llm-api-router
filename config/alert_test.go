@@ -1,16 +1,20 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"llm-api-router/domain"
+	"llm-api-router/pkg/log"
 )
 
 // recorder is a test Alerter that keeps the events it was given.
@@ -31,6 +35,29 @@ func (r *recorder) got() []string {
 	out := make([]string, len(r.events))
 	copy(out, r.events)
 	return out
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // Health alerts are edge-triggered: one event when a backend goes down, one when
@@ -218,5 +245,68 @@ func TestWebhookAlerterFallsBackWhenProxyIsUnusable(t *testing.T) {
 	}
 	if got := hits.Load(); got != 1 {
 		t.Errorf("backend saw %d requests, want 1 (direct after a bad proxy URL)", got)
+	}
+}
+
+func TestWebhookAlerterDoesNotLogURLCredentials(t *testing.T) {
+	var logs lockedLogBuffer
+	prev := log.Default()
+	log.SetDefault(log.New(&logs, log.LevelWarn))
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	a := &webhookAlerter{
+		url: "http://user:supersecret@alerts.example/hook?token=alsosecret",
+		client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("boom")
+		})},
+		sent: make(map[string]time.Time),
+	}
+	a.Notify("server s1 is down")
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "alert was lost") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "alert was lost") {
+		t.Fatalf("the webhook failure was not logged: %s", out)
+	}
+	for _, secret := range []string{"supersecret", "alsosecret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("webhook failure log contains URL credential %q: %s", secret, out)
+		}
+	}
+}
+
+func TestWebhookAlerterDoesNotFollowRedirect(t *testing.T) {
+	redirected := make(chan struct{}, 1)
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer backend.Close()
+
+	a := NewWebhookAlerter(domain.AlertSettings{Webhook: backend.URL}).(*webhookAlerter)
+	req, err := http.NewRequest(http.MethodPost, backend.URL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Errorf("status = %d, want the original 307", resp.StatusCode)
+	}
+	select {
+	case <-redirected:
+		t.Error("cross-origin redirect was followed")
+	default:
 	}
 }

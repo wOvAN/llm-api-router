@@ -196,14 +196,14 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL(srv, probePath), nil)
 	if err != nil {
-		log.Debugf("[health] %s: failed to create probe request: %v", srv.Name, err)
+		log.Debugf("[health] %s: failed to create probe request: %v", srv.Name, proxy.SanitizeError(err))
 		return false
 	}
 	// Probe through the server's configured proxy (same one real OpenAI traffic
 	// uses) — a server only reachable via proxy must not be marked unhealthy.
 	transport, err := proxy.TransportFor(srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert)
 	if err != nil {
-		log.Warnf("[health] %s: %v", srv.Name, err)
+		log.Warnf("[health] %s: %v", srv.Name, proxy.SanitizeError(err))
 		return false
 	}
 	if srv.APIKey != "" {
@@ -213,14 +213,14 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 		req.Header.Set("x-api-key", srv.APIKey)
 	}
 
-	resp, err := (&http.Client{Transport: transport}).Do(req)
+	resp, err := (&http.Client{Transport: transport, CheckRedirect: proxy.NoRedirect}).Do(req)
 	if err != nil {
-		log.Debugf("[health] %s: probe failed: %v", srv.Name, err)
+		log.Debugf("[health] %s: probe failed: %v", srv.Name, proxy.SanitizeError(err))
 		return false
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Warnf("[health] %s: failed to close probe response body: %v", srv.Name, err)
+			log.Warnf("[health] %s: failed to close probe response body: %v", srv.Name, proxy.SanitizeError(err))
 		}
 	}()
 
@@ -234,7 +234,7 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 		// The probe has the model listing in hand; the capability cache walks to
 		// this same URL for the same payload, so it gets the answer here — and a
 		// server that just came back has just re-discovered its models.
-		if t.caps != nil {
+		if t.caps != nil && probePath == healthProbePath {
 			if body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err == nil {
 				t.caps.Observe(srv.ID, body)
 			}

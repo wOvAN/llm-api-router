@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -193,7 +194,11 @@ func collapseNote(fr string, rows []string) string {
 	return "finish_reason=" + fr
 }
 
-// contentTexts reads a Chat Completions `content` value — a string, an array of
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// contentTexts reads a Chat Completions content value: a string, an array of
 // content parts (what a multimodal backend answers), a null, a value that is
 // none of these — and returns the text pieces it carries plus one note per part
 // the spoke cannot read as text. An image part answering an Anthropic client is

@@ -273,10 +273,69 @@ func TestChatToResponsesStreamFailsAResponseThatEndedInError(t *testing.T) {
 	}
 }
 
+func TestChatToResponsesTerminalItemsFollowOutputIndex(t *testing.T) {
+	out := emit(NewChatToResponses(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"answer"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"why"},"finish_reason":"stop"}]}`,
+		`[DONE]`)
+
+	var completed string
+	for _, f := range strings.Split(out, "\n\n") {
+		if strings.HasPrefix(f, "event: response.completed") {
+			completed = f
+		}
+	}
+	if completed == "" {
+		t.Fatalf("stream has no response.completed event:\n%s", out)
+	}
+	_, data, ok := strings.Cut(completed, "\n")
+	if !ok {
+		t.Fatalf("completed event has no data line: %q", completed)
+	}
+	var payload struct {
+		Response struct {
+			Output []struct {
+				Type string `json:"type"`
+			} `json:"output"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(data, "data:"))), &payload); err != nil {
+		t.Fatalf("completed payload is not JSON: %v", err)
+	}
+	if len(payload.Response.Output) != 2 || payload.Response.Output[0].Type != "message" || payload.Response.Output[1].Type != "reasoning" {
+		t.Fatalf("terminal output is not in output_index order: %+v", payload.Response.Output)
+	}
+}
+
+func TestChatToResponsesStreamClosesFailureBeforeFirstChunk(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"message":"boom","type":"server_error"}}`,
+		`{"id":"foreign"}`,
+	} {
+		s := NewChatToResponses()
+		var out strings.Builder
+		for _, f := range s.WriteFrame([]byte("data: " + body + "\n\n")) {
+			out.Write(f)
+		}
+		for _, f := range s.FinishFrames() {
+			out.Write(f)
+		}
+		if !strings.Contains(out.String(), `"type":"response.failed"`) {
+			t.Fatalf("failure before the first chunk has no terminal response.failed:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "data: [DONE]") {
+			t.Fatalf("failed Responses stream has no terminator:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "response.completed") {
+			t.Fatalf("failed Responses stream must not complete:\n%s", out.String())
+		}
+	}
+}
+
 func TestChatToResponsesStreamForwardsAnUpstreamErrorChunk(t *testing.T) {
 	s := NewChatToResponses()
-	// Start the stream first: a response that never opened gets no envelope,
-	// but a started one that dies upstream must close as response.failed.
+	// Start the stream first: this covers the started-stream failure path. The
+	// pre-chunk path is covered above.
 	s.WriteFrame([]byte("data: " + `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n"))
 	frames := s.WriteFrame([]byte("data: " + `{"error":{"message":"boom","type":"server_error"}}` + "\n\n"))
 	if len(frames) != 1 || !strings.HasPrefix(string(frames[0]), "event: error\n") {

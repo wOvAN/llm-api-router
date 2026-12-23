@@ -173,7 +173,11 @@ func (r *chatToResponses) handle(data []byte) [][]byte {
 	if u := chunk.Usage; u != nil {
 		r.readUsage(u)
 	}
-	for _, ch := range chunk.Choices {
+	if len(chunk.Choices) > 1 {
+		r.note("choices=dropped:" + strconv.Itoa(len(chunk.Choices)-1))
+	}
+	if len(chunk.Choices) > 0 {
+		ch := chunk.Choices[0]
 		if u := ch.Usage; u != nil {
 			r.readUsage(u)
 		}
@@ -189,8 +193,8 @@ func (r *chatToResponses) handle(data []byte) [][]byte {
 		for _, tc := range ch.Delta.ToolCalls {
 			frames = append(frames, r.call(tc)...)
 		}
-		if ch.FinishReason != "" {
-			frames = append(frames, r.finish(ch.FinishReason)...)
+		if fr, _ := ch.FinishReason.(string); fr != "" {
+			frames = append(frames, r.finish(fr)...)
 		}
 	}
 	return frames
@@ -254,11 +258,15 @@ func upstreamError(data []byte) (code, msg string) {
 	return code, msg
 }
 
-func (r *chatToResponses) start() [][]byte {
-	r.started = true
+func (r *chatToResponses) ensureID() {
 	if r.id == "" {
 		r.id = "resp_" + shortHash(strconv.FormatInt(time.Now().UnixNano(), 10))
 	}
+}
+
+func (r *chatToResponses) start() [][]byte {
+	r.started = true
+	r.ensureID()
 	partial := map[string]any{"id": r.id, "object": "response", "model": r.model,
 		"created_at": time.Now().Unix(), "status": "in_progress", "output": []any{}}
 	return [][]byte{
@@ -443,6 +451,7 @@ func (r *chatToResponses) finish(fr string) [][]byte {
 }
 
 func (r *chatToResponses) terminal() []byte {
+	r.ensureID()
 	in := r.inputTok
 	if in < 0 {
 		in = 0
@@ -474,25 +483,35 @@ func (r *chatToResponses) terminal() []byte {
 }
 
 // items is the response's `output`: the same items the item events streamed, in
-// the order they appeared, so an SDK that joined mid-stream still reads the whole
-// answer.
+// output_index order, so an SDK that joined mid-stream still reads the whole answer.
 func (r *chatToResponses) items() []any {
-	out := make([]any, 0, 3)
+	byIndex := make(map[int]any, 3)
 	if r.rsItem >= 0 {
-		out = append(out, map[string]any{"id": r.itemID("reasoning"), "type": "reasoning",
+		byIndex[r.rsItem] = map[string]any{"id": r.itemID("reasoning"), "type": "reasoning",
 			"status": "completed",
 			"summary": []any{map[string]any{"type": "summary_text",
-				"text": r.reasoning.String()}}})
+				"text": r.reasoning.String()}}}
 	}
 	if r.msgItem >= 0 {
-		out = append(out, map[string]any{"id": r.itemID("message"), "type": "message",
+		byIndex[r.msgItem] = map[string]any{
+			"id": r.itemID("message"), "type": "message",
 			"role": "assistant", "status": "completed",
-			"content": []any{map[string]any{"type": "output_text",
-				"text": r.text.String(), "annotations": []any{}}}})
+			"content": []any{
+				map[string]any{
+					"type": "output_text", "text": r.text.String(), "annotations": []any{},
+				},
+			},
+		}
 	}
 	for _, c := range r.calls {
-		out = append(out, map[string]any{"id": r.callItemID(c.id), "type": "function_call",
-			"call_id": c.id, "name": c.name, "arguments": c.args.String(), "status": "completed"})
+		byIndex[c.item] = map[string]any{"id": r.callItemID(c.id), "type": "function_call",
+			"call_id": c.id, "name": c.name, "arguments": c.args.String(), "status": "completed"}
+	}
+	out := make([]any, 0, len(byIndex))
+	for i := 0; i < r.next; i++ {
+		if item, ok := byIndex[i]; ok {
+			out = append(out, item)
+		}
 	}
 	return out
 }
@@ -506,17 +525,17 @@ func (r *chatToResponses) FinishFrames() [][]byte {
 		out = append(out, r.handle(r.buf)...)
 		r.buf = nil
 	}
-	if !r.started {
-		r.out = out
-		return out
-	}
 	if r.failed && !r.finished {
-		// An upstream error frame or an untranslatable frame ended the stream
-		// after it opened: close it as response.failed, the terminal a client
-		// acts on, instead of leaving the error event as the last word.
+		// An upstream error frame or an untranslatable frame ended the stream.
+		// A response that never opened gets no created envelope, but it still
+		// owes the failed terminal the client acts on and the stream terminator.
 		out = append(out, r.terminal())
 		r.finished = true
 		return append(out, r.done())
+	}
+	if !r.started {
+		r.out = out
+		return out
 	}
 	if !r.finished {
 		out = append(out, r.closeItems()...)
