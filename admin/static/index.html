@@ -498,9 +498,9 @@ async function loadServers() {
   tbody.innerHTML = servers.map(s => {
     const tags = (s.api_types || []).map(t => {
       const cls = t === 'openai' ? 'tag-openai' : 'tag-anthropic';
-      return `<span class="tag ${cls}">${t}</span>`;
+      return `<span class="tag ${cls}">${esc(t)}</span>`;
     }).join(' ') || '<span style="color:#484f58">(none)</span>';
-    const key = s.api_key ? '••••' + s.api_key.slice(-4) : '(none)';
+    const key = s.api_key ? esc('••••' + s.api_key.slice(-4)) : '(none)';
     // Declared endpoints, next to the protocol tags: `openai` alone does not say
     // whether the backend serves chat, responses or completions, and that is
     // exactly what decides whether a request is converted.

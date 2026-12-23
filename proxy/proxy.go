@@ -87,19 +87,35 @@ func transportFor(proxyURL string, headerTimeout time.Duration, insecureTLS bool
 // headerTimeoutTransports caches one transport per (proxy URL, header bound).
 var headerTimeoutTransports sync.Map
 
+// proxyURLForLog strips userinfo: a proxy URL carries credentials as routinely
+// as a webhook carries a token, and the URL must never reach a log line or an
+// error text.
+func proxyURLForLog(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "<unparseable>"
+	}
+	u.User = nil
+	return u.String()
+}
+
 // TransportFor returns the transport for requests that go through proxyURL
 // ("" = direct connection). The proxy URL may omit the scheme (http assumed)
 // and embed credentials (http://user:pass@host:port). Supported schemes:
-// http, https, socks5, socks5h, socks4, socks4a (the latter via
-// golang.org/x/net/proxy). Transport is per proxy, not per server: servers
-// sharing a proxy share its connection pool.
+// http, https, socks5, socks5h (golang.org/x/net/proxy has no SOCKS4).
+// Transport is per proxy, not per server: servers sharing a proxy share its
+// connection pool.
 //
 // insecureTLS buys a backend whose certificate can not be verified - a local
 // llama.cpp/vLLM box with a self-signed one - by skipping verification for that
 // server only; caCert names a PEM bundle that DOES sign it (a private CA), which
 // is verified as usual on top of the system pool. Both are properties of the
-// BACKEND's certificate, so they apply to the origin handshake and never to a
-// proxy's own. insecureTLS wins when both are set.
+// BACKEND's certificate. Go's http.Transport has no separate TLS config for an
+// HTTPS proxy's own handshake, so the same config covers it too: with
+// insecure_tls a verifying proxy connection is skipped as well, and a custom CA
+// replaces the system roots there. The warning at construction says so; an
+// operator who needs a verified HTTPS proxy must not set either flag for that
+// server. insecureTLS wins when both are set.
 func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundTripper, error) {
 	if proxyURL == "" && !insecureTLS && caCert == "" {
 		return upstreamTransport, nil
@@ -113,7 +129,7 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		}
 		parsed, err := url.Parse(raw)
 		if err != nil || parsed.Host == "" {
-			return nil, fmt.Errorf("invalid proxy URL %q", proxyURL)
+			return nil, fmt.Errorf("invalid proxy URL %q", proxyURLForLog(proxyURL))
 		}
 		// Cached per normalized URL, so proxies differing only in spelling share
 		// one connection pool.
@@ -139,13 +155,18 @@ func TransportFor(proxyURL string, insecureTLS bool, caCert string) (http.RoundT
 		}
 	}
 	if u != nil {
+		if u.Scheme == "https" && (insecureTLS || caCert != "") {
+			// Go's http.Transport reuses TLSClientConfig for the proxy's own
+			// handshake too; see the TransportFor comment.
+			log.Warnf("[proxy] HTTPS proxy with a backend TLS policy (insecure_tls/tls_ca_cert): the policy also covers the proxy's own certificate handshake")
+		}
 		switch u.Scheme {
 		case "http", "https":
 			tr.Proxy = http.ProxyURL(u)
-		default: // socks5, socks5h, socks4, socks4a
+		default: // socks5, socks5h
 			dialer, err := xproxy.FromURL(u, xproxy.Direct)
 			if err != nil {
-				return nil, fmt.Errorf("invalid proxy URL %q: %w", proxyURL, err)
+				return nil, fmt.Errorf("invalid proxy URL %q: %v", proxyURLForLog(proxyURL), err)
 			}
 			// Route every dial (plain and TLS) through the SOCKS tunnel; the
 			// transport performs the TLS handshake itself over the returned conn.
@@ -1776,6 +1797,15 @@ func StreamProxy(ctx context.Context, targetURL string, apiKey string, req *http
 
 	// Copy response headers
 	headers := ld.Header()
+	// Copy response headers. The upstream does not author the router's own
+	// namespace: a backend, or a chained router in front of one, can set
+	// X-Router-* itself, and maps.Copy would overwrite the authoritative values
+	// SetRouterHeaders and router.Handle wrote into this same map.
+	for k := range upstreamResp.Header {
+		if strings.HasPrefix(strings.ToLower(k), "x-router-") {
+			upstreamResp.Header.Del(k)
+		}
+	}
 	maps.Copy(headers, upstreamResp.Header)
 	// The response body may be rewritten (model names change the byte length),
 	// so drop length/framing headers and let Go compute correct chunked framing.

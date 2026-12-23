@@ -2636,3 +2636,55 @@ func TestExtractUsageTotalTokensFallback(t *testing.T) {
 		}
 	})
 }
+
+// A backend (or a chained router in front of one) must not author the
+// router's own response namespace: maps.Copy of the upstream headers used to
+// overwrite the authoritative values SetRouterHeaders and router.Handle wrote
+// into the same map.
+func TestStreamProxyUpstreamCannotForgeRouterHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Router-Server", "forged")
+		w.Header().Set("x-router-attempts", "9/9")
+		w.Header().Set("X-Router-Retries", "7")
+		w.Header().Set("X-Router-Request-Id", "forged")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"gpt-4"}`))
+	}))
+	defer backend.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	rec := httptest.NewRecorder()
+	// router.Handle writes the request id before the proxy runs.
+	rec.Header().Set("X-Router-Request-Id", "req-1")
+	rh := &RouterHeaders{ServerID: "real", ServerName: "Real", Attempts: "1/1", RequestID: "req-1"}
+	if _, err := StreamProxy(context.Background(), backend.URL, "", req, rec, "gpt-4", "gpt-4", rh, false, nil); err != nil {
+		t.Fatalf("StreamProxy: %v", err)
+	}
+	for k, want := range map[string]string{
+		"X-Router-Server":      "real",
+		"X-Router-Server-Name": "Real",
+		"X-Router-Attempts":    "1/1",
+		"X-Router-Retries":     "0",
+		"X-Router-Request-Id":  "req-1",
+		"X-Request-Id":         "req-1",
+	} {
+		if got := rec.Header().Get(k); got != want {
+			t.Errorf("%s = %q, want %q (the upstream must not author router headers)", k, got, want)
+		}
+	}
+}
+
+func TestTransportForErrorsDoNotLeakProxyCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:secret@",
+		"socks4://user:secret@proxy.example:1080",
+	} {
+		_, err := TransportFor(raw, false, "")
+		if err == nil {
+			t.Fatalf("TransportFor(%q): want an error", raw)
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("error for %q leaks the proxy password: %v", raw, err)
+		}
+	}
+}

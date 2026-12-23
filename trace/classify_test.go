@@ -80,3 +80,26 @@ func TestClassifyEmptyBody(t *testing.T) {
 		t.Errorf("GET voice list = %q/%q, want voices with no features", class, f)
 	}
 }
+
+// The scanner is a byte scan, not a parser: a client can send malformed JSON
+// and the classification must degrade to best-effort features, never panic
+// (Classify runs on the request path, before any JSON validation).
+func TestClassifyAndRedactMalformedJSONDoNotPanic(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","stream":"`,
+		`{"model":"m","stream":"abc`,
+		`{"system":"`,
+		`{"a":"`,
+		`{"model":"m","stream":`,
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("panic on %q: %v", body, r)
+				}
+			}()
+			Classify("/v1/chat/completions", "application/json", []byte(body))
+			RedactRequest([]byte(body), "application/json")
+		}()
+	}
+}

@@ -61,8 +61,15 @@ func redactJSON(body []byte) string {
 			continue
 		}
 		valEnd := skipJSONString(body, j)
+		// An unterminated string has no closing quote to exclude: the value runs
+		// to the end of the body. Slicing valEnd-1 unconditionally would panic on
+		// a body that ends right after the opening quote.
+		valStop := valEnd - 1
+		if valEnd-1 <= j || body[valEnd-1] != '"' {
+			valStop = valEnd
+		}
 		key := string(body[i+1 : keyEnd-1])
-		val := body[j+1 : valEnd-1]
+		val := body[j+1 : valStop]
 		if kind, size, raw, ok := binaryString(key, string(val)); ok {
 			buf.Write(body[cur:j])
 			buf.WriteString(`"` + stub(kind, size, raw) + `"`)

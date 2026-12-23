@@ -939,3 +939,16 @@ func attrValues(shell string) []string {
 	}
 	return out
 }
+
+// The servers table renders api_types and the tail of api_key into innerHTML:
+// both come from the admin write path, and an unescaped value is stored XSS
+// in the operator's own console.
+func TestGUIServerTableEscapesAPIKeyAndTypes(t *testing.T) {
+	src := guiSource(t)
+	if !strings.Contains(src, `<span class="tag ${cls}">${esc(t)}</span>`) {
+		t.Error("api_types tag is rendered without esc()")
+	}
+	if !strings.Contains(src, "esc('••••' + s.api_key.slice(-4))") {
+		t.Error("api_key suffix is interpolated into innerHTML without esc()")
+	}
+}
