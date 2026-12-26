@@ -52,12 +52,12 @@ type rRequest struct {
 // DecodedResponsesKeys is rRequest's key set, derived from its own json tags — the
 // baseline DroppedKeys compares a Responses request against. Same rule as
 // DecodedRequestKeys: derived, not transcribed.
-var DecodedResponsesKeys = decodedKeys(reflect.TypeOf(rRequest{}))
+var DecodedResponsesKeys = decodedKeys(reflect.TypeFor[rRequest]())
 
 func decodedKeys(typ reflect.Type) map[string]bool {
 	out := make(map[string]bool, typ.NumField())
-	for i := 0; i < typ.NumField(); i++ {
-		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+	for field := range typ.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if name != "" && name != "-" {
 			out[name] = true
 		}

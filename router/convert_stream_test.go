@@ -440,7 +440,7 @@ func TestHandleConvertForwardedErrorBodyIsTranslated(t *testing.T) {
 // dispatches on them.
 func clientEvents(s string) []string {
 	var out []string
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		if name, ok := strings.CutPrefix(line, "event: "); ok {
 			out = append(out, name)
 		}
@@ -498,7 +498,7 @@ func TestHandleConvertStreamEndsOnDoneWithNoFinishReason(t *testing.T) {
 	}
 	// One event per delivery: every blank-line-separated block is an event, so a
 	// block that opens with a data: line is a frame that was split or glued.
-	for _, ev := range strings.Split(strings.TrimRight(out, "\n"), "\n\n") {
+	for ev := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n\n") {
 		if !strings.HasPrefix(ev, "event: ") {
 			t.Fatalf("delivered chunk is not one event: %q", ev)
 		}

@@ -619,7 +619,7 @@ func TestJevAttemptsCache(t *testing.T) {
 	rule.Jev.CacheTTL = 60
 
 	body := []byte(`{"model":"auto","messages":[{"role":"user","content":"same text"}]}`)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
 		attempts, out := r.jevAttempts(req, rule, body, "auto")
 		if len(attempts) != 4 || attempts[0].server.ID != "s2" {
@@ -714,7 +714,7 @@ func TestJevAttemptsImages(t *testing.T) {
 
 func TestJevRequestImagesCap(t *testing.T) {
 	var parts []string
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		parts = append(parts, fmt.Sprintf(`{"type":"image_url","image_url":{"url":"data:image/png;base64,%d"}}`, i))
 	}
 	body := []byte(`{"model":"auto","messages":[{"role":"user","content":[` + strings.Join(parts, ",") + `]}]}`)

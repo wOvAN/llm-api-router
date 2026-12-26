@@ -452,10 +452,7 @@ func (r *chatToResponses) finish(fr string) [][]byte {
 
 func (r *chatToResponses) terminal() []byte {
 	r.ensureID()
-	in := r.inputTok
-	if in < 0 {
-		in = 0
-	}
+	in := max(r.inputTok, 0)
 	resp := map[string]any{
 		"id": r.id, "object": "response", "model": r.model,
 		"created_at": time.Now().Unix(), "output": r.items(),

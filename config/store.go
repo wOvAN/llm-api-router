@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -169,9 +170,7 @@ func cloneConfig(in *domain.Config) *domain.Config {
 		copy(srvCopy.Protocols, srv.Protocols)
 		if srv.Headers != nil {
 			srvCopy.Headers = make(map[string]string, len(srv.Headers))
-			for k, v := range srv.Headers {
-				srvCopy.Headers[k] = v
-			}
+			maps.Copy(srvCopy.Headers, srv.Headers)
 		}
 		if srv.ProxyEnabled != nil {
 			v := *srv.ProxyEnabled
@@ -306,9 +305,7 @@ func cloneHeaders(h map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(h))
-	for k, v := range h {
-		out[k] = v
-	}
+	maps.Copy(out, h)
 	return out
 }
 

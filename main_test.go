@@ -405,7 +405,7 @@ func TestHealthIsTheReadinessAlias(t *testing.T) {
 		t.Fatalf("read main.go: %v", err)
 	}
 	routed := false
-	for _, line := range strings.Split(string(src), "\n") {
+	for line := range strings.SplitSeq(string(src), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, `mux.Handle("/health"`) {
 			continue
@@ -568,7 +568,7 @@ func TestAllAdminRoutesAreGuarded(t *testing.T) {
 		t.Fatalf("read main.go: %v", err)
 	}
 	routed := 0
-	for _, line := range strings.Split(string(src), "\n") {
+	for line := range strings.SplitSeq(string(src), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !strings.HasPrefix(trimmed, `mux.Handle("/admin/api`) {
 			continue
@@ -795,14 +795,14 @@ func TestClientEdgeDeniedConcurrentWithRebuild(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			edge.Rebuild()
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			_ = edge.Denied()
 		}
 	}()

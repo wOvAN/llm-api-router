@@ -343,8 +343,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		log.Errorf("[%s] failed to read request body: %v", req.URL.Path, err)
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			refuse(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -1024,8 +1023,7 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 				default:
 					// An SSE-form backend answer is still an HTTP answer, not a
 					// transport failure; keep its status class in the attempt row.
-					var streamAnswer *proxy.StreamErrorResponse
-					if errors.As(err, &streamAnswer) {
+					if streamAnswer, ok := errors.AsType[*proxy.StreamErrorResponse](err); ok {
 						status = streamAnswer.StatusCode
 					}
 				}
@@ -1552,12 +1550,7 @@ func (r *Router) anyServerHealthy(rule *domain.RoutingRule) bool {
 			}
 		}
 	}
-	for _, id := range ids {
-		if r.health.IsHealthy(id) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ids, r.health.IsHealthy)
 }
 
 // rewriteAttemptBody points the request body at the attempt's target model.

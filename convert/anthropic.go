@@ -36,7 +36,7 @@ type aRequest struct {
 // with nothing to say so — which is what the router's `keys:<n>dropped` note
 // counts. It is derived, not transcribed, so a new field on the decoder is
 // accounted for the moment it exists.
-var DecodedRequestKeys = decodedKeys(reflect.TypeOf(aRequest{}))
+var DecodedRequestKeys = decodedKeys(reflect.TypeFor[aRequest]())
 
 // DroppedKeys compares what the client sent against what the backend will see and
 // reports the TOP-LEVEL keys that left with no per-field note to explain them. A

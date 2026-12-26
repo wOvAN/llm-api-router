@@ -843,8 +843,8 @@ func TestServerProxyURL(t *testing.T) {
 	}{
 		{name: "no proxy means direct", server: domain.Server{}, want: ""},
 		{name: "proxy without flag means direct", server: domain.Server{Proxy: "http://base:3128"}, want: ""},
-		{name: "disabled proxy means direct", server: domain.Server{Proxy: "http://base:3128", ProxyEnabled: boolPtr(false)}, want: ""},
-		{name: "explicitly enabled proxy works", server: domain.Server{Proxy: "http://base:3128", ProxyEnabled: boolPtr(true)}, want: "http://base:3128"},
+		{name: "disabled proxy means direct", server: domain.Server{Proxy: "http://base:3128", ProxyEnabled: new(false)}, want: ""},
+		{name: "explicitly enabled proxy works", server: domain.Server{Proxy: "http://base:3128", ProxyEnabled: new(true)}, want: "http://base:3128"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -854,8 +854,6 @@ func TestServerProxyURL(t *testing.T) {
 		})
 	}
 }
-
-func boolPtr(b bool) *bool { return &b }
 
 func TestSettingsTraceRoundTrips(t *testing.T) {
 	dir := t.TempDir()

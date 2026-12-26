@@ -25,32 +25,32 @@ type Settings struct {
 
 	// Trace are the startup defaults for the on-demand request trace
 	// (trace.Store holds the live window; it is never persisted).
-	Trace TraceSettings `json:"trace,omitempty"`
+	Trace TraceSettings `json:"trace"`
 
-	Convert ConvertSettings `json:"convert,omitempty"`
+	Convert ConvertSettings `json:"convert"`
 
 	// Inbound bounds what clients may send the router (see config.InboundLimiter).
 	// RPS 0 (the default) is unlimited, so a config that never mentions it routes
 	// exactly as before.
-	Inbound InboundSettings `json:"inbound,omitempty"`
+	Inbound InboundSettings `json:"inbound"`
 
 	// CORS answers cross-origin requests for browser clients. Off by default:
 	// the router is an internal service, and a browser grant is a decision.
-	CORS COSSettings `json:"cors,omitempty"`
+	CORS COSSettings `json:"cors"`
 
 	// Routing bounds the failover chain (see router.Handle).
-	Routing RoutingSettings `json:"routing,omitempty"`
+	Routing RoutingSettings `json:"routing"`
 
 	// Health tunes the background probe of the backends.
-	Health HealthSettings `json:"health,omitempty"`
+	Health HealthSettings `json:"health"`
 
 	// Limiter tunes the failure tracker that cools a backend down.
-	Limiter LimiterSettings `json:"limiter,omitempty"`
+	Limiter LimiterSettings `json:"limiter"`
 
 	// Alerts is the out-of-band notice for the events nobody is watching the GUI
 	// for: a backend going down, coming back, entering its cooldown. Webhook empty
 	// (the default) sends nothing, so a config that never mentions it is silent.
-	Alerts AlertSettings `json:"alerts,omitempty"`
+	Alerts AlertSettings `json:"alerts"`
 }
 
 // AlertSettings is the alerting webhook (LiteLLM's alert_to_webhook_url). Events

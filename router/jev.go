@@ -685,11 +685,11 @@ func jevRequestText(body []byte) (string, int) {
 	}
 	// Last user turn with text — agent loops end on tool_result-only turns,
 	// the conversation's task lives in an earlier user turn.
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" {
+	for _, msg := range slices.Backward(msgs) {
+		if msg.Role != "user" {
 			continue
 		}
-		if t := jevContentText(msgs[i].Content); t != "" {
+		if t := jevContentText(msg.Content); t != "" {
 			return jevStripReminders(t), tokens
 		}
 	}
@@ -757,8 +757,8 @@ func jevRequestImages(body []byte) []string {
 	if json.Unmarshal(raw, &msgs) != nil {
 		return nil
 	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" {
+	for _, msg := range slices.Backward(msgs) {
+		if msg.Role != "user" {
 			continue
 		}
 		var blocks []struct {
@@ -770,7 +770,7 @@ func jevRequestImages(body []byte) []string {
 				Data      string `json:"data"`
 			} `json:"source"`
 		}
-		if json.Unmarshal(msgs[i].Content, &blocks) != nil {
+		if json.Unmarshal(msg.Content, &blocks) != nil {
 			return nil
 		}
 		var out []string
