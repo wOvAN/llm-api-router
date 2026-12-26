@@ -54,6 +54,24 @@ func TestNewStore(t *testing.T) {
 	})
 }
 
+// A null server or rule entry in config.json is malformed config, not a panic:
+// Load must report it and leave the store untouched.
+func TestStoreLoadRejectsNullEntries(t *testing.T) {
+	cases := map[string]string{
+		"server": `{"servers":{"s1":null},"profiles":[{"id":"default","name":"default","rules":[]}],"active_profile_id":"default"}`,
+		"rule":   `{"servers":{},"profiles":[{"id":"default","name":"default","rules":[null]}],"active_profile_id":"default"}`,
+	}
+	for name, body := range cases {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if _, err := NewStore(path); err == nil {
+			t.Errorf("%s: NewStore accepted a null entry, want an error", name)
+		}
+	}
+}
+
 func TestStore_AddGetServer(t *testing.T) {
 	s := newEmptyStore(t)
 

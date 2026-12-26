@@ -181,8 +181,10 @@ func TestHandleContextWindowGateUsesTheBackendsOwnDeclaration(t *testing.T) {
 
 	// What the health probe feeds the shared cache with.
 	caps := config.NewCapabilitiesCache()
-	caps.Observe("small", []byte(`{"data":[{"id":"chat","context_length":1024}]}`))
-	caps.Observe("big", []byte(`{"data":[{"id":"chat","context_length":200000}]}`))
+	smallServer, _ := store.GetServer("small")
+	bigServer, _ := store.GetServer("big")
+	caps.Observe(smallServer, []byte(`{"data":[{"id":"chat","context_length":1024}]}`))
+	caps.Observe(bigServer, []byte(`{"data":[{"id":"chat","context_length":200000}]}`))
 	r := New(store, ms, nil, nil, nil, ts, caps)
 
 	prompt := strings.Repeat("word ", 4000) // ~5k chars ≈ 1.25k tokens > 1024

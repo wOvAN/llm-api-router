@@ -13,7 +13,8 @@ import (
 	"llm-api-router/proxy"
 )
 
-// inboundSweepAt bounds the limiter's key map; past it, idle buckets are dropped.
+// inboundSweepAt bounds the limiter's key map; past it, idle buckets are dropped
+// and, if active buckets alone fill the map, the least-recently-used one is evicted.
 const inboundSweepAt = 4096
 
 // InboundLimiter is a token bucket per client (or one shared bucket) in front of
@@ -29,7 +30,7 @@ type InboundLimiter struct {
 	burst  float64
 	perIP  bool
 	keys   map[string]*inboundBucket
-	denied atomic.Int64 // requests the bucket turned away (see Denied)
+	denied *atomic.Int64 // requests the bucket turned away (see Denied)
 }
 
 type inboundBucket struct {
@@ -50,7 +51,18 @@ func NewInboundLimiter(s domain.InboundSettings) *InboundLimiter {
 		// burst up, so the limiter always lets a single request through.
 		burst = math.Ceil(s.RPS)
 	}
-	return &InboundLimiter{rps: s.RPS, burst: burst, perIP: s.PerIP, keys: map[string]*inboundBucket{}}
+	return &InboundLimiter{rps: s.RPS, burst: burst, perIP: s.PerIP,
+		keys: map[string]*inboundBucket{}, denied: &atomic.Int64{}}
+}
+
+// SetDeniedCounter lets a rebuilt limiter report into the caller's cumulative
+// denial counter, so shedding before a config reload stays visible and a request
+// still holding the old chain's middleware is counted too.
+func (l *InboundLimiter) SetDeniedCounter(counter *atomic.Int64) {
+	if l == nil || counter == nil {
+		return
+	}
+	l.denied = counter
 }
 
 // Denied reports how many requests the bucket has turned away since the process
@@ -77,6 +89,17 @@ func (l *InboundLimiter) Allow(key string) (bool, time.Duration) {
 	if !ok {
 		if len(l.keys) >= inboundSweepAt {
 			l.sweepLocked()
+			if len(l.keys) >= inboundSweepAt {
+				var oldestKey string
+				var oldest time.Time
+				first := true
+				for k, bucket := range l.keys {
+					if first || bucket.last.Before(oldest) {
+						oldestKey, oldest, first = k, bucket.last, false
+					}
+				}
+				delete(l.keys, oldestKey)
+			}
 		}
 		b = &inboundBucket{tokens: l.burst, last: time.Now()}
 		l.keys[key] = b

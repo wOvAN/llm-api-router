@@ -49,6 +49,19 @@ func NewCapabilitiesCache() *CapabilitiesCache {
 	}
 }
 
+// capabilityKey identifies the backend a cached listing came from: the server
+// ID alone lets a repointed server keep answering from its old backend's listing
+// for the rest of the cache TTL. Every input to the /v1/models probe is part of
+// the key, so an admin edit changes the key and the next read probes afresh.
+func capabilityKey(srv *domain.Server) string {
+	insecure := "0"
+	if srv.InsecureTLS {
+		insecure = "1"
+	}
+	return srv.ID + "\x00" + ModelsURL(srv) + "\x00" + srv.APIKey + "\x00" +
+		srv.ProxyURL() + "\x00" + insecure + "\x00" + srv.TLSCACert
+}
+
 // Vision reports whether srv's model accepts image input. known=false means the
 // backend did not say (absent modality fields, unknown model, probe failure),
 // in which case the caller must treat the candidate as vision-unknown.
@@ -57,15 +70,16 @@ func (c *CapabilitiesCache) Vision(ctx context.Context, srv *domain.Server, mode
 		return false, false
 	}
 
+	key := capabilityKey(srv)
 	c.mu.Lock()
-	entry, ok := c.entries[srv.ID]
+	entry, ok := c.entries[key]
 	fresh := ok && time.Since(entry.fetched) < c.ttl
 	if !fresh {
 		c.mu.Unlock()
 		entry = probeServerCapabilities(ctx, srv)
 		c.mu.Lock()
 		entry.fetched = time.Now()
-		c.entries[srv.ID] = entry
+		c.entries[key] = entry
 	}
 	defer c.mu.Unlock()
 
@@ -88,14 +102,15 @@ func (c *CapabilitiesCache) Audio(ctx context.Context, srv *domain.Server, model
 		return false, false
 	}
 
+	key := capabilityKey(srv)
 	c.mu.Lock()
-	entry, ok := c.entries[srv.ID]
+	entry, ok := c.entries[key]
 	if !ok || time.Since(entry.fetched) >= c.ttl {
 		c.mu.Unlock()
 		entry = probeServerCapabilities(ctx, srv)
 		c.mu.Lock()
 		entry.fetched = time.Now()
-		c.entries[srv.ID] = entry
+		c.entries[key] = entry
 	}
 	defer c.mu.Unlock()
 	return entry.audio[model], entry.audio[model]
@@ -109,23 +124,24 @@ func (c *CapabilitiesCache) Context(ctx context.Context, srv *domain.Server, mod
 		return 0
 	}
 
+	key := capabilityKey(srv)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.entries[srv.ID]
+	entry, ok := c.entries[key]
 	if !ok || time.Since(entry.fetched) >= c.ttl {
 		c.mu.Unlock()
 		entry = probeServerCapabilities(ctx, srv)
 		c.mu.Lock()
 		entry.fetched = time.Now()
-		c.entries[srv.ID] = entry
+		c.entries[key] = entry
 	}
 	return entry.context[model]
 }
 
 // Observe records a /v1/models listing the caller already fetched (the health
 // probe fetches one every interval) as the server's capabilities.
-func (c *CapabilitiesCache) Observe(serverID string, body []byte) {
-	if c == nil || serverID == "" {
+func (c *CapabilitiesCache) Observe(srv *domain.Server, body []byte) {
+	if c == nil || srv == nil || srv.ID == "" {
 		return
 	}
 	caps, ok := parseCapabilities(body)
@@ -135,7 +151,7 @@ func (c *CapabilitiesCache) Observe(serverID string, body []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	caps.fetched = time.Now()
-	c.entries[serverID] = caps
+	c.entries[capabilityKey(srv)] = caps
 }
 
 func probeServerCapabilities(ctx context.Context, srv *domain.Server) serverCapabilities {

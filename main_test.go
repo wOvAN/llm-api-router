@@ -810,6 +810,59 @@ func TestClientEdgeDeniedConcurrentWithRebuild(t *testing.T) {
 	wg.Wait()
 }
 
+// The denial counter is process-lifetime: a reload rebuilds the limiter with a
+// fresh bucket, but shed traffic before the reload and on an old chain's in-flight
+// request must stay visible to the operator.
+func TestClientEdgeDeniedIsCumulativeAcrossRebuild(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"servers":{},"profiles":[{"id":"default","name":"default","rules":[]}],` +
+		`"active_profile_id":"default","settings":{"inbound":{"rps":1,"burst":1}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := config.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	edge := newClientEdge(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	denied := func(h http.Handler) bool {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Result().StatusCode == http.StatusTooManyRequests
+	}
+
+	if denied(edge) || !denied(edge) {
+		t.Fatal("first request allowed, second denied expected")
+	}
+	if got := edge.Denied(); got != 1 {
+		t.Fatalf("Denied() = %d, want 1 before the reload", got)
+	}
+
+	old := *edge.next.Load()
+	edge.Rebuild()
+	if got := edge.Denied(); got != 1 {
+		t.Fatalf("Denied() = %d, want the pre-reload denial to survive the rebuild", got)
+	}
+
+	if !denied(old) {
+		t.Fatal("the old chain's limiter kept its spent bucket, so its request must deny")
+	}
+	if got := edge.Denied(); got != 2 {
+		t.Fatalf("Denied() = %d, want an old-chain denial to stay visible after rebuild", got)
+	}
+
+	if denied(edge) || !denied(edge) {
+		t.Fatal("new chain: first request allowed, second denied expected")
+	}
+	if got := edge.Denied(); got != 3 {
+		t.Fatalf("Denied() = %d, want 3 after the new-chain denial", got)
+	}
+}
+
 // The probe and the failure tracker read their knobs from the config, at startup
 // and on every reload: a backend that does not serve /v1/models reads as an outage
 // until the path is fixed, and a flaky-but-recovering GPU is benched for the

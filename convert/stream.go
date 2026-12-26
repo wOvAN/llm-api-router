@@ -290,15 +290,15 @@ func reframe(frame []byte) [][]byte {
 }
 
 // isChunkShape reports whether a JSON object is a Chat Completions chunk. The
-// choices array is the discriminator: metadata alone does not make a foreign
-// object a chunk, and an empty array is the valid usage-only shape.
+// choices key is the discriminator: metadata alone does not make a foreign
+// object a chunk, and both an empty array and null are valid usage-only shapes.
 func isChunkShape(o map[string]json.RawMessage) bool {
 	raw, ok := o["choices"]
 	if !ok {
 		return false
 	}
 	var choices []json.RawMessage
-	return json.Unmarshal(raw, &choices) == nil && choices != nil
+	return json.Unmarshal(raw, &choices) == nil
 }
 
 type cStreamChoice struct {

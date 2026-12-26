@@ -150,9 +150,13 @@ func (t *HealthTracker) checkAll() {
 			log.Debugf("[health] %s: inside its Retry-After window, probe skipped", srv.Name)
 			continue
 		}
-		if t.checkServer(srv) {
+		if healthy, throttled := t.checkServer(srv); healthy {
 			log.Infof("[health] %s is back", srv.Name)
-			t.MarkHealthy(id)
+			// A probe that was throttled marks the server healthy (an HTTP answer
+			// is not an outage) but leaves its Retry-After window in place: if the
+			// router later sees a failure and the server goes down, the next probe
+			// must still wait out the backend's own window.
+			t.markHealthy(id, !throttled)
 		}
 	}
 }
@@ -185,8 +189,10 @@ func probeURL(srv *domain.Server, path string) string {
 	return strings.ReplaceAll(u, "/v1/v1", "/v1")
 }
 
-// checkServer pings the server's /v1/models endpoint.
-func (t *HealthTracker) checkServer(srv *domain.Server) bool {
+// checkServer pings the server's /v1/models endpoint. The second result reports
+// whether this answer set a Retry-After throttle window that must survive the
+// healthy mark.
+func (t *HealthTracker) checkServer(srv *domain.Server) (healthy, throttled bool) {
 	t.mu.RLock()
 	timeout, probePath := t.timeout, t.probePath
 	t.mu.RUnlock()
@@ -197,14 +203,14 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL(srv, probePath), nil)
 	if err != nil {
 		log.Debugf("[health] %s: failed to create probe request: %v", srv.Name, proxy.SanitizeError(err))
-		return false
+		return false, false
 	}
 	// Probe through the server's configured proxy (same one real OpenAI traffic
 	// uses) — a server only reachable via proxy must not be marked unhealthy.
 	transport, err := proxy.TransportFor(srv.ProxyURL(), srv.InsecureTLS, srv.TLSCACert)
 	if err != nil {
 		log.Warnf("[health] %s: %v", srv.Name, proxy.SanitizeError(err))
-		return false
+		return false, false
 	}
 	if srv.APIKey != "" {
 		// Both auth conventions: an Anthropic-compatible backend answers 401
@@ -216,7 +222,7 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 	resp, err := (&http.Client{Transport: transport, CheckRedirect: proxy.NoRedirect}).Do(req)
 	if err != nil {
 		log.Debugf("[health] %s: probe failed: %v", srv.Name, proxy.SanitizeError(err))
-		return false
+		return false, false
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -236,27 +242,29 @@ func (t *HealthTracker) checkServer(srv *domain.Server) bool {
 		// server that just came back has just re-discovered its models.
 		if t.caps != nil && probePath == healthProbePath {
 			if body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); err == nil {
-				t.caps.Observe(srv.ID, body)
+				t.caps.Observe(srv, body)
 			}
 		}
-		return true
+		return true, false
 	case http.StatusTooManyRequests:
 		// The backend is throttling the probe. Obey it: probing on every tick is
 		// how a health check becomes the reason the server stays 429.
+		timed := false
 		if d := proxy.RetryAfterHeader(resp.Header); d > 0 {
 			t.mu.Lock()
 			t.throttled[srv.ID] = time.Now().Add(d)
 			t.mu.Unlock()
+			timed = true
 		}
 		log.Warnf("[health] %s is up but answers %s to the probe — check its api_key",
 			srv.Name, http.StatusText(resp.StatusCode))
-		return true
+		return true, timed
 	case http.StatusUnauthorized, http.StatusForbidden:
 		log.Warnf("[health] %s is up but answers %s to the probe — check its api_key",
 			srv.Name, http.StatusText(resp.StatusCode))
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }
 
 // IsHealthy reports whether the server is currently considered healthy.
@@ -268,13 +276,21 @@ func (t *HealthTracker) IsHealthy(id string) bool {
 
 // MarkHealthy marks a server as healthy.
 func (t *HealthTracker) MarkHealthy(id string) {
+	t.markHealthy(id, true)
+}
+
+// markHealthy marks a server healthy and, when clearThrottle is true, ends its
+// Retry-After window. A probe answer that was itself throttled passes false.
+func (t *HealthTracker) markHealthy(id string, clearThrottle bool) {
 	t.mu.Lock()
 	// A server the tracker has never seen (added through the admin API after
 	// Start()) has no status at all; it is not "back" from anything.
 	healthy, known := t.status[id]
 	wasDown := known && !healthy
 	t.status[id] = true
-	delete(t.throttled, id) // a success ends the throttle conversation
+	if clearThrottle {
+		delete(t.throttled, id) // a success ends the throttle conversation
+	}
 	alerter := t.alerter
 	t.mu.Unlock()
 	// Edge-triggered: the router calls this on every successful request, so

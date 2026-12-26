@@ -150,14 +150,14 @@ func TestCustomHealthProbeDoesNotOverwriteCapabilities(t *testing.T) {
 	defer backend.Close()
 
 	store := newHealthStore(t, backend.URL)
+	srv, _ := store.GetServer("s1")
 	caps := NewCapabilitiesCache()
-	caps.Observe("s1", []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	caps.Observe(srv, []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
 	tt := NewHealthTracker(store, time.Hour, caps)
 	tt.SetProbe("/health", 2*time.Second)
 	tt.MarkUnhealthy("s1")
 	tt.checkAll()
 
-	srv, _ := store.GetServer("s1")
 	if vision, known := caps.Vision(context.Background(), srv, "chat"); !known || !vision {
 		t.Errorf("Vision(chat) = %v,%v, want the earlier model listing to survive", vision, known)
 	}
@@ -265,6 +265,31 @@ func TestHealthProbeBacksOffAfter429(t *testing.T) {
 	tt.checkAll()
 	if got := hits.Load(); got != 1 {
 		t.Errorf("backend probed %d times within its Retry-After window, want 1", got)
+	}
+}
+
+// The throttle belongs to the backend, not to the particular probe answer: a
+// probe that says 429 marks the server healthy, but if the router later sees a
+// transport failure and marks it down, the next probe must still obey the window.
+func TestHealthProbeRetryAfterSurvivesServerGoingDown(t *testing.T) {
+	var hits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer backend.Close()
+
+	tt := NewHealthTracker(newHealthStore(t, backend.URL), time.Hour, nil)
+	tt.MarkUnhealthy("s1")
+	tt.checkAll()
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("first probe hits = %d, want 1", got)
+	}
+	tt.MarkUnhealthy("s1") // the router saw a failure; the probe must not hammer inside the window
+	tt.checkAll()
+	if got := hits.Load(); got != 1 {
+		t.Errorf("backend probed %d times inside its Retry-After window, want 1", got)
 	}
 }
 

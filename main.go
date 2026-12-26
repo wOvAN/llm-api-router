@@ -462,7 +462,8 @@ type clientEdge struct {
 	store   *config.Store
 	inner   http.Handler
 	next    atomic.Pointer[http.Handler]
-	limiter atomic.Pointer[config.InboundLimiter] // kept for its denial counter (see Denied)
+	limiter atomic.Pointer[config.InboundLimiter] // the current limiter; retained for the structural test
+	denied  atomic.Int64                          // cumulative across rebuilds (see Denied)
 }
 
 func newClientEdge(store *config.Store, inner http.Handler) *clientEdge {
@@ -471,15 +472,11 @@ func newClientEdge(store *config.Store, inner http.Handler) *clientEdge {
 	return e
 }
 
-// Denied reports how many requests the inbound rate limit has turned away (0
-// when the limit is off). Shedding traffic has to reach the operator, not only
-// the client that got the 429.
+// Denied reports how many requests the inbound rate limit has turned away since
+// the process started (0 when the limit never denied one). Shedding traffic has
+// to reach the operator, not only the client that got the 429.
 func (e *clientEdge) Denied() int64 {
-	limiter := e.limiter.Load()
-	if limiter == nil {
-		return 0
-	}
-	return limiter.Denied()
+	return e.denied.Load()
 }
 
 // Rebuild assembles the chain from the settings the store holds right now.
@@ -487,6 +484,9 @@ func (e *clientEdge) Rebuild() {
 	s := e.store.GetSettings()
 	h := e.inner
 	limiter := config.NewInboundLimiter(s.Inbound)
+	if limiter != nil {
+		limiter.SetDeniedCounter(&e.denied)
+	}
 	h = limiter.Middleware(h)
 	h = config.NewCORS(s.CORS).Middleware(h)
 	e.limiter.Store(limiter)

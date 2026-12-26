@@ -118,6 +118,54 @@ func TestHandleConvertStreamUsageChunkStaysInsideTheEmitter(t *testing.T) {
 	}
 }
 
+// A backend's usage-only chunk spells choices as null instead of an empty array;
+// that is still a chat chunk, not a foreign frame: treating it as foreign makes
+// the emitter fail open, emit event: error and truncate a stream that actually
+// completed cleanly.
+func TestHandleConvertStreamUsageChunkWithNullChoices(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		f := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"id\":\"c1\",\"model\":\"claude\",\"choices\":" +
+			"[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"id\":\"c1\",\"model\":\"claude\",\"choices\":null," +
+			"\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n" +
+			"data: [DONE]\n\n"))
+		f.Flush()
+	}))
+	defer backend.Close()
+
+	r, store, ms, _ := newTestRouter(t)
+	if err := store.AddServer(&domain.Server{ID: "s1", Name: "s1", URL: backend.URL,
+		APITypes:  []domain.APIType{domain.APITypeOpenAI},
+		Protocols: []domain.ServerProtocol{{Path: "/v1/chat/completions"}}}); err != nil {
+		t.Fatalf("AddServer: %v", err)
+	}
+	if err := store.AddRule(&domain.RoutingRule{IncomingModels: []string{"claude"}, ServerID: "s1",
+		TargetModel: "claude", NumRetries: -1, Enabled: true}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	out := w.Body.String()
+	if strings.Contains(out, "event: error") {
+		t.Fatalf("a choices:null usage chunk was treated as a foreign frame:\n%s", out)
+	}
+	last := out[strings.LastIndex(out, "event: message_delta"):]
+	if !strings.Contains(last, `"input_tokens":9`) || !strings.Contains(last, `"output_tokens":4`) {
+		t.Fatalf("the closing message_delta lost the usage:\n%s", out)
+	}
+	if rec := ms.Recent(); len(rec) != 1 || rec[0].PromptTokens != 9 || rec[0].CompletionTokens != 4 {
+		t.Fatalf("native usage not read: %+v", rec)
+	}
+}
+
 // A dying backend answers 5xx with the SSE frames it had buffered. The proxy
 // refuses to forward that (an SSE client can not parse it as a response), reports
 // it as a failure, and the client gets OUR status: a text/plain 502 whose text

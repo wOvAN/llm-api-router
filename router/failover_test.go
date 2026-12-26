@@ -165,6 +165,93 @@ func TestHandleAllBackendsFailServeLastBackendAnswer(t *testing.T) {
 	}
 }
 
+// The last buffered answer is the one that served the request, so the response
+// headers and the metric must describe that answer's attempt - not the later
+// fallback attempt that failed after the answer was already buffered.
+func TestHandleAllBackendsFailLastAnswerRestoresAttemptMetadata(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"type":"server_error","message":"boom-primary"}}`))
+	}))
+	defer primary.Close()
+
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+	}))
+	fallbackURL := fallback.URL
+	fallback.Close() // hijacked + closed: instant transport error
+
+	r, store, ms, _ := newTestRouter(t)
+	if err := store.AddServer(&domain.Server{ID: "primary", Name: "Primary", URL: primary.URL,
+		APITypes:  []domain.APIType{domain.APITypeOpenAI},
+		Protocols: []domain.ServerProtocol{{Path: "/v1/chat/completions"}}}); err != nil {
+		t.Fatalf("AddServer primary: %v", err)
+	}
+	if err := store.AddServer(&domain.Server{ID: "fallback", Name: "Fallback", URL: fallbackURL,
+		APITypes:  []domain.APIType{domain.APITypeAnthropic},
+		Protocols: []domain.ServerProtocol{{Path: "/v1/messages"}}}); err != nil {
+		t.Fatalf("AddServer fallback: %v", err)
+	}
+	if err := store.AddRule(&domain.RoutingRule{
+		IncomingModels: []string{"claude"},
+		TargetModel:    "primary-model",
+		ServerID:       "primary",
+		NumRetries:     -1,
+		Fallbacks:      []domain.FallbackEntry{{ServerID: "fallback", TargetModel: "fallback-model"}},
+		Enabled:        true,
+	}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"claude","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	res := w.Result()
+	if res.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want the buffered primary 500: %s", res.StatusCode, w.Body.String())
+	}
+	if body := w.Body.String(); !strings.Contains(body, "boom-primary") {
+		t.Fatalf("body = %q, want the primary's buffered error", body)
+	}
+	if got := res.Header.Get("X-Router-Server"); got != "primary" {
+		t.Errorf("X-Router-Server = %q, want primary", got)
+	}
+	if got := res.Header.Get("X-Router-Server-Name"); got != "Primary" {
+		t.Errorf("X-Router-Server-Name = %q, want Primary", got)
+	}
+	if got := res.Header.Get("X-Router-Attempts"); got != "1/2" {
+		t.Errorf("X-Router-Attempts = %q, want 1/2 (the answer came from attempt 1)", got)
+	}
+	if got := res.Header.Get("X-Router-Retries"); got != "0" {
+		t.Errorf("X-Router-Retries = %q, want 0", got)
+	}
+	if got := res.Header.Get("X-Router-Fallback-Errors"); got != "" {
+		t.Errorf("X-Router-Fallback-Errors = %q, want none: the serving attempt came before any failure", got)
+	}
+	if got := res.Header.Get("X-Router-Convert"); got != "messages>chat" {
+		t.Errorf("X-Router-Convert = %q, want messages>chat from the primary attempt", got)
+	}
+	rec := ms.Recent()
+	if len(rec) != 1 {
+		t.Fatalf("recent = %d, want 1", len(rec))
+	}
+	if rec[0].ServerID != "primary" || rec[0].TargetModel != "primary-model" {
+		t.Errorf("metric server=%q target=%q, want primary/primary-model", rec[0].ServerID, rec[0].TargetModel)
+	}
+	if rec[0].Convert != "messages>chat" || rec[0].UpstreamEndpoint != "/v1/chat/completions" {
+		t.Errorf("metric convert=%q upstream=%q, want messages>chat /v1/chat/completions",
+			rec[0].Convert, rec[0].UpstreamEndpoint)
+	}
+}
+
 // A router behind this router (a chained deployment) answers with its own
 // X-Router-* headers, describing its inner hop. The buffered answer is relayed
 // with the backend's headers, so the namespace has to stay ours: a client that

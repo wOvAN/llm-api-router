@@ -280,7 +280,7 @@ func TestHandleRefusalTailReportsNoConversion(t *testing.T) {
 	}
 	if err := store.AddRule(&domain.RoutingRule{IncomingModels: []string{"claude"},
 		ServerID: "chatty", TargetModel: "claude", NumRetries: -1, Enabled: true,
-		Fallbacks: []domain.FallbackEntry{{ServerID: "responder"}}}); err != nil {
+		Fallbacks: []domain.FallbackEntry{{ServerID: "responder", TargetModel: "resp-model"}}}); err != nil {
 		t.Fatalf("AddRule: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
@@ -295,9 +295,97 @@ func TestHandleRefusalTailReportsNoConversion(t *testing.T) {
 	if got := res.Header.Get("X-Router-Convert"); got != "" {
 		t.Fatalf("the refusal carries the failed attempt's conversion: X-Router-Convert=%q", got)
 	}
+	for _, header := range []string{
+		"X-Router-Server", "X-Router-Server-Name", "X-Router-Attempts", "X-Router-Retries",
+		"X-Router-Fallback-Errors", "X-Router-Convert-Notes",
+	} {
+		if got := res.Header.Get(header); got != "" {
+			t.Errorf("the refusal carries the failed attempt's %s=%q", header, got)
+		}
+	}
 	rec := ms.Recent()
 	if len(rec) != 1 || rec[0].Convert != "" || rec[0].UpstreamEndpoint != "" {
 		t.Fatalf("the refusal metric must describe no conversion: %+v", rec)
+	}
+	if rec[0].ServerID != "responder" || rec[0].TargetModel != "resp-model" {
+		t.Errorf("the refusal metric describes the refusing attempt: server=%q target=%q, want responder/resp-model",
+			rec[0].ServerID, rec[0].TargetModel)
+	}
+}
+
+// A failed attempt can leave X-Router-* attempt headers on the writer map before
+// a later attempt refuses. All of them must be removed, not only the conversion
+// pair, and the metric must describe the refusing attempt.
+func TestHandleRefusalTailClearsAttemptHeaders(t *testing.T) {
+	dead := func() string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if answerProbe(w, req) {
+				return
+			}
+		}))
+		url := s.URL
+		s.Close()
+		return url
+	}
+	firstURL, secondURL := dead(), dead()
+	refuser := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if answerProbe(w, req) {
+			return
+		}
+	}))
+	refuserURL := refuser.URL
+	refuser.Close()
+
+	r, store, ms, _ := newTestRouter(t)
+	for _, s := range []*domain.Server{
+		{ID: "chatty1", Name: "chatty1", URL: firstURL,
+			APITypes:  []domain.APIType{domain.APITypeOpenAI},
+			Protocols: []domain.ServerProtocol{{Path: "/v1/chat/completions"}}},
+		{ID: "chatty2", Name: "chatty2", URL: secondURL,
+			APITypes:  []domain.APIType{domain.APITypeOpenAI},
+			Protocols: []domain.ServerProtocol{{Path: "/v1/chat/completions"}}},
+		{ID: "responder", Name: "responder", URL: refuserURL,
+			APITypes:  []domain.APIType{domain.APITypeOpenAI},
+			Protocols: []domain.ServerProtocol{{Path: "/v1/responses"}}},
+	} {
+		if err := store.AddServer(s); err != nil {
+			t.Fatalf("AddServer %s: %v", s.ID, err)
+		}
+	}
+	if err := store.AddRule(&domain.RoutingRule{IncomingModels: []string{"claude"},
+		ServerID: "chatty1", TargetModel: "primary-model", NumRetries: -1, Enabled: true,
+		Fallbacks: []domain.FallbackEntry{
+			{ServerID: "chatty2", TargetModel: "chatty-model"},
+			{ServerID: "responder", TargetModel: "resp-model"},
+		}}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`))
+	w := httptest.NewRecorder()
+	r.Handle(w, req)
+
+	res := w.Result()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400: %s", res.StatusCode, w.Body.String())
+	}
+	for _, header := range []string{
+		"X-Router-Server", "X-Router-Server-Name", "X-Router-Attempts", "X-Router-Retries",
+		"X-Router-Fallback-Errors", "X-Router-Convert", "X-Router-Convert-Notes",
+	} {
+		if got := res.Header.Get(header); got != "" {
+			t.Errorf("refusal carries stale %s=%q", header, got)
+		}
+	}
+	rec := ms.Recent()
+	if len(rec) != 1 {
+		t.Fatalf("recent = %d, want 1", len(rec))
+	}
+	if rec[0].ServerID != "responder" || rec[0].TargetModel != "resp-model" {
+		t.Errorf("refusal metric = server %q target %q, want responder/resp-model", rec[0].ServerID, rec[0].TargetModel)
+	}
+	if rec[0].Convert != "" || rec[0].UpstreamEndpoint != "" {
+		t.Errorf("refusal metric must report no conversion: convert=%q path=%q", rec[0].Convert, rec[0].UpstreamEndpoint)
 	}
 }
 
