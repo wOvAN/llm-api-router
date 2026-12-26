@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -140,12 +141,7 @@ func matches(filter []string, v string) bool {
 	if len(filter) == 0 {
 		return true
 	}
-	for _, f := range filter {
-		if f == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(filter, v)
 }
 
 // Add writes an entry into the ring.

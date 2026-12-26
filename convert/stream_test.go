@@ -125,7 +125,7 @@ func TestChatToMessagesStreamText(t *testing.T) {
 	}
 	// Every emitted frame is one complete SSE event: the client's parser splits on
 	// blank lines, and a half frame glues itself onto the next (opencode #7692).
-	for _, f := range strings.Split(strings.TrimRight(out, "\n"), "\n\n") {
+	for f := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n\n") {
 		if !strings.HasPrefix(f, "event: ") || !strings.Contains(f, "\ndata: ") {
 			t.Fatalf("incomplete frame emitted: %q", f)
 		}
@@ -145,7 +145,7 @@ func TestChatToMessagesStreamText(t *testing.T) {
 // them.
 func eventNames(s string) []string {
 	var out []string
-	for _, ev := range strings.Split(strings.TrimRight(s, "\n"), "\n\n") {
+	for ev := range strings.SplitSeq(strings.TrimRight(s, "\n"), "\n\n") {
 		line, _, _ := strings.Cut(ev, "\n")
 		out = append(out, strings.TrimPrefix(line, "event: "))
 	}
@@ -296,7 +296,7 @@ func TestChatToMessagesStreamParallelToolCalls(t *testing.T) {
 	idOf := map[int]string{}
 	args := map[string]string{}
 	stopped := map[string]bool{}
-	for _, ev := range strings.Split(strings.TrimRight(out, "\n"), "\n\n") {
+	for ev := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n\n") {
 		var e struct {
 			Type         string `json:"type"`
 			Index        int    `json:"index"`

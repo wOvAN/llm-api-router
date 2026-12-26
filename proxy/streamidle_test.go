@@ -40,8 +40,7 @@ func TestStreamProxyStreamIdleTimeoutEndsAWedgedStream(t *testing.T) {
 	_, err := StreamProxy(req.Context(), backend.URL, "", req, w, "gpt-4", "gpt-4", nil, false, nil)
 	elapsed := time.Since(start)
 
-	var mse *MidStreamError
-	if !errors.As(err, &mse) {
+	if _, ok := errors.AsType[*MidStreamError](err); !ok {
 		t.Fatalf("err = %v, want a *MidStreamError (headers are already sent, so no fallback is possible)", err)
 	}
 	if elapsed > 10*time.Second {

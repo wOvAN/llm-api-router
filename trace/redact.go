@@ -160,13 +160,13 @@ func isBase64Byte(b byte) bool {
 // ponytail: naive boundary split, the discipline of proxy/multipart.go — the
 // form is never parsed, so megabytes of audio are copied zero times.
 func redactMultipart(body []byte) string {
-	nl := bytes.IndexByte(body, '\n')
-	if nl < 0 {
+	before, after, ok := bytes.Cut(body, []byte{'\n'})
+	if !ok {
 		return string(body)
 	}
-	delim := string(bytes.TrimRight(body[:nl], "\r\n"))
+	delim := string(bytes.TrimRight(before, "\r\n"))
 	var out bytes.Buffer
-	for _, part := range bytes.Split(body[nl+1:], []byte("\n"+delim)) {
+	for part := range bytes.SplitSeq(after, []byte("\n"+delim)) {
 		out.WriteString(delim)
 		head, payload, ok := splitPart(part)
 		if !ok {

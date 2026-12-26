@@ -1,16 +1,15 @@
 package trace
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
 
 func containsFeature(t *testing.T, f []string, want string) {
 	t.Helper()
-	for _, v := range f {
-		if v == want {
-			return
-		}
+	if slices.Contains(f, want) {
+		return
 	}
 	t.Errorf("features %q missing %q", f, want)
 }

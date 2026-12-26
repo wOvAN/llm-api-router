@@ -350,10 +350,7 @@ func (c *chatToMessages) start() []byte {
 			id = "msg_" + hex.EncodeToString(b[:])
 		}
 	}
-	input := c.inputTok
-	if input < 0 {
-		input = 0
-	}
+	input := max(c.inputTok, 0)
 	return frame("message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": id, "type": "message", "role": "assistant", "model": c.model,
 		"content": []any{},

@@ -2002,8 +2002,7 @@ func TestStreamProxyDoesNotBufferPartialRetryableErrorBody(t *testing.T) {
 	w := httptest.NewRecorder()
 	pm, err := StreamProxy(req.Context(), backend.URL, "key", req, w, "gpt-4", "gpt-4", nil, false, nil)
 
-	var bufErr *UpstreamResponseError
-	if errors.As(err, &bufErr) {
+	if bufErr, ok := errors.AsType[*UpstreamResponseError](err); ok {
 		t.Fatalf("a partial body was buffered as a complete backend answer: %v", bufErr)
 	}
 	if err == nil {
@@ -2624,7 +2623,7 @@ func TestTranslateWriterOverflowRelaysWholeBody(t *testing.T) {
 	tw.setJSON(true)
 
 	chunk := bytes.Repeat([]byte("x"), MaxTranslatedBody/2)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		if _, err := tw.Write(chunk); err != nil {
 			t.Fatalf("write %d: %v", i, err)
 		}

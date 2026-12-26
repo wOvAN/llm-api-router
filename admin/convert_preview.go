@@ -92,8 +92,7 @@ func convertOptions(store *config.Store) convert.Options {
 }
 
 func codeOf(err error) string {
-	var ce *convert.Error
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*convert.Error](err); ok {
 		return ce.Code
 	}
 	return ""

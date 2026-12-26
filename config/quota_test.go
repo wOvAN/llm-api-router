@@ -95,13 +95,11 @@ func TestQuotaAllowReservesRPMSlotAtomically(t *testing.T) {
 	var admitted atomic.Int32
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if q2.Allow("srv-2") {
 				admitted.Add(1)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if admitted.Load() != 3 {

@@ -110,11 +110,11 @@ func unknownFieldPath(err error) ([]string, bool) {
 			break
 		}
 		tail := msg[i+len(wrapper):]
-		j := strings.Index(tail, wire)
-		if j < 0 {
+		_, after, ok := strings.Cut(tail, wire)
+		if !ok {
 			return nil, false
 		}
-		path = append(path, strings.Trim(tail[j+len(wire):], `"`))
+		path = append(path, strings.Trim(after, `"`))
 		msg = msg[:i]
 	}
 	name := strings.Trim(strings.TrimPrefix(msg, "json: unknown field "), `"`)

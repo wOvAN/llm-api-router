@@ -53,7 +53,7 @@ func TestChatToResponsesStreamText(t *testing.T) {
 			t.Fatalf("response.completed lacks %s:\n%s", want, tail)
 		}
 	}
-	for _, f := range strings.Split(strings.TrimRight(out, "\n"), "\n\n") {
+	for f := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n\n") {
 		if strings.HasPrefix(f, "data: [DONE]") {
 			continue
 		}
@@ -72,7 +72,7 @@ func TestChatToResponsesStreamNumbersEveryEvent(t *testing.T) {
 		`[DONE]`)
 	prev := int64(-1)
 	n := 0
-	for _, f := range strings.Split(strings.TrimRight(out, "\n"), "\n\n") {
+	for f := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n\n") {
 		if strings.HasPrefix(f, "data: [DONE]") {
 			continue
 		}
@@ -134,7 +134,7 @@ func TestChatToResponsesStreamToolCallIndexReuse(t *testing.T) {
 		`[DONE]`)
 	var a, b string
 	added := 0
-	for _, f := range strings.Split(out, "\n\n") {
+	for f := range strings.SplitSeq(out, "\n\n") {
 		if strings.Contains(f, "response.output_item.added") {
 			added++
 		}
@@ -186,7 +186,7 @@ func TestChatToResponsesStreamToolCalls(t *testing.T) {
 		t.Fatalf("call ids lost:\n%s", out)
 	}
 	var a, b string
-	for _, f := range strings.Split(out, "\n\n") {
+	for f := range strings.SplitSeq(out, "\n\n") {
 		if !strings.Contains(f, "response.function_call_arguments.done") {
 			continue
 		}
@@ -280,7 +280,7 @@ func TestChatToResponsesTerminalItemsFollowOutputIndex(t *testing.T) {
 		`[DONE]`)
 
 	var completed string
-	for _, f := range strings.Split(out, "\n\n") {
+	for f := range strings.SplitSeq(out, "\n\n") {
 		if strings.HasPrefix(f, "event: response.completed") {
 			completed = f
 		}
