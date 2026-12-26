@@ -63,6 +63,11 @@ func (s *Store) Load() error {
 	if cfg.Servers == nil {
 		cfg.Servers = make(map[string]*domain.Server)
 	}
+	for id, srv := range cfg.Servers {
+		if srv == nil {
+			return fmt.Errorf("config: server %q is null", id)
+		}
+	}
 	if len(cfg.Profiles) == 0 {
 		cfg.Profiles = []domain.RuleProfile{{ID: "default", Name: "default", Rules: make([]*domain.RoutingRule, 0)}}
 	}
@@ -75,7 +80,10 @@ func (s *Store) Load() error {
 		if p.Rules == nil {
 			p.Rules = make([]*domain.RoutingRule, 0)
 		}
-		for _, rule := range p.Rules {
+		for idx, rule := range p.Rules {
+			if rule == nil {
+				return fmt.Errorf("config: rule %d in profile %q is null", idx, p.ID)
+			}
 			if len(rule.FallbackServerIDs) > 0 && len(rule.Fallbacks) == 0 {
 				for _, id := range rule.FallbackServerIDs {
 					rule.Fallbacks = append(rule.Fallbacks, domain.FallbackEntry{ServerID: id})

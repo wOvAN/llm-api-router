@@ -547,6 +547,7 @@ func SetRouterHeaders(w http.ResponseWriter, h *RouterHeaders) {
 	}
 	w.Header().Set("X-Router-Server", h.ServerID)
 	w.Header().Set("X-Router-Server-Name", h.ServerName)
+	w.Header().Del("X-Router-Attempts")
 	if h.Attempts != "" {
 		w.Header().Set("X-Router-Attempts", h.Attempts)
 	}
@@ -554,6 +555,9 @@ func SetRouterHeaders(w http.ResponseWriter, h *RouterHeaders) {
 	// across retry/fallback attempts, so a previous attempt's value must be
 	// overwritten for the attempt that actually served the request.
 	w.Header().Set("X-Router-Retries", strconv.Itoa(h.Retries))
+	// Same persistence rule for fallback errors: an attempt with none must clear
+	// what an earlier attempt wrote.
+	w.Header().Del("X-Router-Fallback-Errors")
 	if len(h.FallbackErrors) > 0 {
 		if b, err := json.Marshal(h.FallbackErrors); err == nil {
 			w.Header().Set("X-Router-Fallback-Errors", string(b))
@@ -1486,11 +1490,32 @@ func (t *translateWriter) finish() {
 	}
 }
 
-// extractSSEContents extracts text content from SSE data events.
-// It handles both OpenAI (delta.content) and Anthropic (delta.text) formats.
+// extractSSEContents extracts streamed prose from SSE data events: OpenAI
+// choices[0].delta content/reasoning_content (string or multimodal text parts),
+// Anthropic delta text/thinking, and Responses' top-level string delta
+// (response.output_text.delta). Repeated reasoning, thinking or Responses text
+// otherwise streams past the loop detector unseen.
 func extractSSEContents(data []byte) []string {
 	var contents []string
 	dataStr := string(data)
+
+	// Append string content or the text parts of a multimodal content array.
+	appendText := func(v any) {
+		switch x := v.(type) {
+		case string:
+			if x != "" {
+				contents = append(contents, x)
+			}
+		case []any:
+			for _, part := range x {
+				if p, ok := part.(map[string]any); ok {
+					if text, ok := p["text"].(string); ok && text != "" {
+						contents = append(contents, text)
+					}
+				}
+			}
+		}
+	}
 
 	// Split by "data:" prefix (with optional leading whitespace after colon)
 	for line := range strings.SplitSeq(dataStr, "data:") {
@@ -1520,21 +1545,22 @@ func extractSSEContents(data []byte) []string {
 			continue
 		}
 
-		// OpenAI format: choices[0].delta.content
+		// OpenAI format: choices[0].delta.content / reasoning_content
 		if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
 			if choice, ok := choices[0].(map[string]any); ok {
 				if delta, ok := choice["delta"].(map[string]any); ok {
-					if content, ok := delta["content"].(string); ok && content != "" {
-						contents = append(contents, content)
-					}
+					appendText(delta["content"])
+					appendText(delta["reasoning_content"])
 				}
 			}
 		}
-		// Anthropic format: delta.text
+		// Anthropic format: delta.text / delta.thinking; Responses format:
+		// top-level delta string (response.output_text.delta).
 		if delta, ok := obj["delta"].(map[string]any); ok {
-			if text, ok := delta["text"].(string); ok && text != "" {
-				contents = append(contents, text)
-			}
+			appendText(delta["text"])
+			appendText(delta["thinking"])
+		} else {
+			appendText(obj["delta"])
 		}
 	}
 

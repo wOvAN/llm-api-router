@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -144,5 +145,18 @@ func TestInboundLimiterCountsDenials(t *testing.T) {
 	var nilLimiter *InboundLimiter
 	if got := nilLimiter.Denied(); got != 0 {
 		t.Errorf("Denied() on a disabled limiter = %d, want 0", got)
+	}
+}
+
+// A sweep only drops buckets idle past two refill periods, so a crowd of active
+// distinct clients makes the map grow without bound: the cap has to bound the
+// map regardless of whether anyone has gone idle yet.
+func TestInboundLimiterKeysStayBounded(t *testing.T) {
+	l := NewInboundLimiter(domain.InboundSettings{RPS: 1, Burst: 1, PerIP: true})
+	for i := range inboundSweepAt + 10 {
+		l.Allow(fmt.Sprintf("client-%d", i))
+	}
+	if got := len(l.keys); got > inboundSweepAt {
+		t.Errorf("keys = %d, want capped at %d", got, inboundSweepAt)
 	}
 }

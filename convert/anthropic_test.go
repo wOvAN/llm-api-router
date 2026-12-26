@@ -130,6 +130,23 @@ func TestMessagesToChatRefusesUnrepresentable(t *testing.T) {
 				name, CodeField, code, field)
 		}
 	}
+	// document/audio are always-400 class even inside a tool_result: drop_params
+	// must not turn them into silent losses.
+	for _, tc := range []struct {
+		typ, field string
+	}{
+		{"document", "tool_result.document"},
+		{"audio", "tool_result.audio"},
+	} {
+		body := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[` +
+			`{"type":"tool_result","tool_use_id":"t","content":[{"type":"` + tc.typ + `","source":{"type":"base64","media_type":"application/octet-stream","data":"AAA"}}]}]}]}`
+		_, _, err := MessagesToChat([]byte(body), Options{DropParams: true})
+		code, field, ok := fieldErr(err, "")
+		if err == nil || !ok || code != CodeField || field != tc.field {
+			t.Fatalf("tool_result.%s with drop_params: want *convert.Error{%s, field %q}, got code=%q field=%q err=%v",
+				tc.typ, CodeField, tc.field, code, field, err)
+		}
+	}
 	// drop_params turns the refusal into a reported drop.
 	_, notes, err := MessagesToChat([]byte(`{"model":"m","max_tokens":1,"top_k":5,"messages":[]}`),
 		Options{DropParams: true})

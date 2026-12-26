@@ -222,15 +222,42 @@ func TestCapabilitiesCacheContextWindow(t *testing.T) {
 	}
 }
 
-// The health probe feeds the same cache from the listing it already fetched.
-func TestCapabilitiesObserveIgnoresNonModelBody(t *testing.T) {
+// The cache is keyed to the server it probed, not just to the ID: repointing a
+// server ID at a different backend must not keep answering from the old backend's
+// /v1/models listing for the rest of the TTL.
+func TestCapabilitiesCacheRefreshesWhenServerURLChanges(t *testing.T) {
+	visionBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	}))
+	defer visionBackend.Close()
+	textBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text"]}}]}`))
+	}))
+	defer textBackend.Close()
+
 	c := NewCapabilitiesCache()
-	c.Observe("s1", []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
-	for _, body := range []string{"ready", `{"error":"not ready"}`, `{}`, `{"data":null}`} {
-		c.Observe("s1", []byte(body))
+	old := &domain.Server{ID: "s1", Name: "s1", URL: visionBackend.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}}
+	if v, ok := c.Vision(context.Background(), old, "chat"); !ok || !v {
+		t.Fatalf("old backend chat = %v/%v, want known vision", v, ok)
 	}
 
+	updated := &domain.Server{ID: "s1", Name: "s1", URL: textBackend.URL, APITypes: []domain.APIType{domain.APITypeOpenAI}}
+	if v, ok := c.Vision(context.Background(), updated, "chat"); !ok || v {
+		t.Errorf("updated backend chat = %v/%v, want known blind from the new backend", v, ok)
+	}
+}
+
+// The health probe feeds the same cache from the listing it already fetched.
+// The cache belongs to the backend whose listing said it: a body that is not a
+// model listing (ready, a JSON error, null data) changes nothing.
+func TestCapabilitiesObserveIgnoresNonModelBody(t *testing.T) {
+	c := NewCapabilitiesCache()
 	server := &domain.Server{ID: "s1", Name: "s1", URL: "http://127.0.0.1:1"}
+	c.Observe(server, []byte(`{"data":[{"id":"chat","architecture":{"input_modalities":["text","image"]}}]}`))
+	for _, body := range []string{"ready", `{"error":"not ready"}`, `{}`, `{"data":null}`} {
+		c.Observe(server, []byte(body))
+	}
+
 	if vision, known := c.Vision(context.Background(), server, "chat"); !known || !vision {
 		t.Errorf("Vision(chat) = %v,%v, want the valid listing to survive", vision, known)
 	}
@@ -238,9 +265,9 @@ func TestCapabilitiesObserveIgnoresNonModelBody(t *testing.T) {
 
 func TestCapabilitiesCacheContextWindowFromObserve(t *testing.T) {
 	c := NewCapabilitiesCache()
-	c.Observe("s1", []byte(`{"data":[{"id":"chat","context_length":8192}]}`))
-
 	server := &domain.Server{ID: "s1", Name: "s1", URL: "http://127.0.0.1:1"}
+	c.Observe(server, []byte(`{"data":[{"id":"chat","context_length":8192}]}`))
+
 	if got := c.Context(context.Background(), server, "chat"); got != 8192 {
 		t.Errorf("chat = %d, want 8192", got)
 	}

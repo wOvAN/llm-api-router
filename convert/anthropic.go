@@ -403,7 +403,7 @@ func convertMessage(m aMsg, drop, refuse func(string, string) error) ([]any, err
 			calls = append(calls, map[string]any{"id": b.ID, "type": "function",
 				"function": map[string]any{"name": b.Name, "arguments": args}})
 		case "tool_result":
-			body, err := toolResultContent(b, drop)
+			body, err := toolResultContent(b, drop, refuse)
 			if err != nil {
 				return nil, err
 			}
@@ -440,7 +440,7 @@ func convertMessage(m aMsg, drop, refuse func(string, string) error) ([]any, err
 	return append(out, map[string]any{"role": m.Role, "content": parts}), nil
 }
 
-func toolResultContent(b aBlock, drop func(string, string) error) (string, error) {
+func toolResultContent(b aBlock, drop, refuse func(string, string) error) (string, error) {
 	var s string
 	if json.Unmarshal(b.Content, &s) == nil {
 		return s, nil
@@ -454,6 +454,12 @@ func toolResultContent(b aBlock, drop func(string, string) error) (string, error
 		if blk.Type == "text" {
 			parts = append(parts, blk.Text)
 			continue
+		}
+		if blk.Type == "document" || blk.Type == "audio" {
+			// document/audio are the always-400 class wherever they appear:
+			// drop_params can not buy them off inside a tool result either.
+			return "", refuse("tool_result."+blk.Type,
+				blk.Type+" content can not be ingested by a Chat Completions backend")
 		}
 		if err := drop("tool_result."+blk.Type, "a tool result must be text for Chat Completions"); err != nil {
 			return "", err

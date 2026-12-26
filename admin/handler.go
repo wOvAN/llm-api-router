@@ -162,6 +162,11 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 // including one raised by the cap.
 const maxAdminBodyBytes = 1 << 20
 
+// maxBackendModelsBytes bounds a backend's /v1/models listing fetched by the
+// admin console. Listings can carry architecture/spec metadata, so the admin
+// body cap is too tight for them; the cap stays finite and bounded.
+const maxBackendModelsBytes = 8 << 20
+
 func decodeAdminJSON(w http.ResponseWriter, req *http.Request, dst any) bool {
 	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxAdminBodyBytes)).Decode(dst); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -297,12 +302,12 @@ func (h *Handler) getServerModels(w http.ResponseWriter, req *http.Request, id s
 			} `json:"status"`
 		} `json:"data"`
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAdminBodyBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBackendModelsBytes+1))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "failed to read server response: "+proxy.SanitizeError(err).Error())
 		return
 	}
-	if len(body) > maxAdminBodyBytes {
+	if len(body) > maxBackendModelsBytes {
 		writeError(w, http.StatusBadGateway, "server returned too large a models response")
 		return
 	}

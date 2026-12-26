@@ -1225,6 +1225,38 @@ func TestExtractSSEContents(t *testing.T) {
 			t.Errorf("got %d contents, want 0", len(contents))
 		}
 	})
+
+	t.Run("OpenAI reasoning_content", func(t *testing.T) {
+		data := []byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n")
+		contents := extractSSEContents(data)
+		if len(contents) != 1 || contents[0] != "thinking" {
+			t.Errorf("contents = %q, want [thinking]", contents)
+		}
+	})
+
+	t.Run("Anthropic thinking delta", func(t *testing.T) {
+		data := []byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"thinking\":\"hmm\"}}\n")
+		contents := extractSSEContents(data)
+		if len(contents) != 1 || contents[0] != "hmm" {
+			t.Errorf("contents = %q, want [hmm]", contents)
+		}
+	})
+
+	t.Run("Responses output_text delta", func(t *testing.T) {
+		data := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello responses\"}\n")
+		contents := extractSSEContents(data)
+		if len(contents) != 1 || contents[0] != "hello responses" {
+			t.Errorf("contents = %q, want [hello responses]", contents)
+		}
+	})
+
+	t.Run("OpenAI multimodal content parts", func(t *testing.T) {
+		data := []byte("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"vision says\"}]}}]}\n")
+		contents := extractSSEContents(data)
+		if len(contents) != 1 || contents[0] != "vision says" {
+			t.Errorf("contents = %q, want [vision says]", contents)
+		}
+	})
 }
 
 func TestLoopDetectorNoLoop(t *testing.T) {
@@ -1264,6 +1296,22 @@ func TestLoopDetectorDetectsLoop(t *testing.T) {
 
 	if !ld.detected {
 		t.Error("loop should be detected for repeated content")
+	}
+}
+
+func TestLoopDetectorDetectsRepeatedReasoning(t *testing.T) {
+	recorder := &testResponseWriter{header: make(http.Header)}
+	ld := newLoopDetector(recorder, context.Background(), false)
+
+	repeated := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" repeated thought \"}}]}\n"
+	for range loopDetectionWindow + 5 {
+		if _, err := ld.Write([]byte(repeated)); err != nil {
+			break
+		}
+	}
+
+	if !ld.detected {
+		t.Error("loop should be detected for repeated reasoning_content")
 	}
 }
 

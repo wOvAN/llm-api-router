@@ -960,9 +960,21 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 				if pm != nil {
 					hintMs = pm.RetryAfterMs
 				}
-				lastAnswer = &bufferedAnswer{resp: buffered, serverID: srv.ID,
-					targetModel: targetModel, wasFallback: wasFallback, translator: meta.translator,
-					retryAfterMs: hintMs}
+				lastAnswer = &bufferedAnswer{
+					resp:           buffered,
+					serverID:       srv.ID,
+					serverName:     srv.Name,
+					targetModel:    targetModel,
+					attemptsLabel:  fmt.Sprintf("%d/%d", i+1, len(attempts)),
+					retries:        retry,
+					fallbackErrors: append([]string(nil), attemptErrors...),
+					upstreamPath:   meta.upstreamPath,
+					convert:        meta.convert,
+					convertNotes:   append([]string(nil), meta.convertNotes...),
+					wasFallback:    wasFallback,
+					translator:     meta.translator,
+					retryAfterMs:   hintMs,
+				}
 			}
 			if retry < retriesLeft {
 				log.Warnf("[%s] model=%q — retrying %s (%d/%d): %v",
@@ -1026,15 +1038,22 @@ func (r *Router) Handle(w http.ResponseWriter, req *http.Request) {
 
 	if refusal != nil {
 		// Nothing was sent for the refusing attempt, so it served nothing: reset
-		// the per-attempt plan fields (an earlier attempt that reached the proxy
-		// filled them, and its eager headers sit on the same writer map) and
-		// delete the convert headers. The refusal is reported the same way the
-		// single-attempt refusal is — no conversion, no upstream endpoint — in
-		// the headers and the metric alike.
+		// the per-attempt fields (an earlier attempt that reached the proxy filled
+		// them, and its eager headers sit on the same writer map) and clear every
+		// attempt header. The refusal is reported the same way the single-attempt
+		// refusal is — no conversion, no upstream endpoint, no serving server — in
+		// the headers and the metric alike. A refusal is set only on the last
+		// attempt, so that attempt is the one the metric describes.
 		meta.upstreamPath, meta.convert, meta.convertNotes, meta.translator = "", "", nil, nil
-		w.Header().Del("X-Router-Convert")
-		w.Header().Del("X-Router-Convert-Notes")
-		r.record(req, requestStart, model, attempts[0].targetModel, attempts[0].server.ID,
+		meta.retries = 0
+		for _, header := range []string{
+			"X-Router-Server", "X-Router-Server-Name", "X-Router-Attempts", "X-Router-Retries",
+			"X-Router-Fallback-Errors", "X-Router-Convert", "X-Router-Convert-Notes", "X-Router-Status",
+		} {
+			w.Header().Del(header)
+		}
+		refusing := attempts[len(attempts)-1]
+		r.record(req, requestStart, model, refusing.targetModel, refusing.server.ID,
 			proxy.ProxyMetrics{}, http.StatusBadRequest, refusal.Error(),
 			len(attempts) > 1, apiType, jev, meta)
 		log.Warnf("[%s] model=%q — refused: %v", req.URL.Path, model, refusal)
@@ -1102,10 +1121,15 @@ func (r *Router) serveLastAnswer(w http.ResponseWriter, req *http.Request, reque
 			w.Header().Add(k, v)
 		}
 	}
-	w.Header().Set("X-Router-Server", answer.serverID)
-	if srv, ok := r.store.GetServer(answer.serverID); ok {
-		w.Header().Set("X-Router-Server-Name", srv.Name)
-	}
+	proxy.SetRouterHeaders(w, &proxy.RouterHeaders{
+		ServerID:       answer.serverID,
+		ServerName:     answer.serverName,
+		Attempts:       answer.attemptsLabel,
+		Retries:        answer.retries,
+		FallbackErrors: answer.fallbackErrors,
+		Convert:        answer.convert,
+		ConvertNotes:   answer.convertNotes,
+	})
 	w.Header().Set("X-Router-Status", strconv.Itoa(resp.StatusCode))
 	// The proxy never ran for this answer, so the correlation id it stamps on
 	// every proxied response is stamped here: this is the response a client quotes
@@ -1121,6 +1145,13 @@ func (r *Router) serveLastAnswer(w http.ResponseWriter, req *http.Request, reque
 	if _, err := w.Write(body); err != nil {
 		log.Errorf("[%s] failed to write the backend's answer: %v", req.URL.Path, err)
 	}
+	// The metric must describe the answer's attempt, not the later attempt that
+	// failed after this answer was buffered.
+	meta.retries = answer.retries
+	meta.upstreamPath = answer.upstreamPath
+	meta.convert = answer.convert
+	meta.convertNotes = append([]string(nil), answer.convertNotes...)
+	meta.translator = answer.translator
 	r.record(req, requestStart, model, answer.targetModel, answer.serverID,
 		proxy.ProxyMetrics{StatusCode: resp.StatusCode, ResponseSize: int64(len(body))},
 		resp.StatusCode, string(body), answer.wasFallback, apiType, jev, meta)
@@ -1313,11 +1344,18 @@ func sameServerRetries(err error, configured int) int {
 // attempt that produced it so the metric, the fallback marker and the response
 // translation all describe the attempt that answered.
 type bufferedAnswer struct {
-	resp        *proxy.UpstreamResponseError
-	serverID    string
-	targetModel string
-	wasFallback bool
-	translator  proxy.StreamTranslator
+	resp           *proxy.UpstreamResponseError
+	serverID       string
+	serverName     string
+	targetModel    string
+	attemptsLabel  string
+	retries        int
+	fallbackErrors []string
+	upstreamPath   string
+	convert        string
+	convertNotes   []string
+	wasFallback    bool
+	translator     proxy.StreamTranslator
 	// retryAfterMs is the Retry-After THIS answer carried, bounded on the way out
 	// by proxy.ClientRetryAfterSeconds. The verbatim header is not the client's
 	// answer: one backend's 50-minute throttle hint, relayed as-is, is a
