@@ -434,6 +434,200 @@ func TestNewStreamResponsesDirection(t *testing.T) {
 	}
 }
 
+func TestChatToResponsesStreamSplitsTextAroundReasoning(t *testing.T) {
+	out := emit(NewChatToResponses(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"A"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"R"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"B"},`+
+			`"finish_reason":"stop"}]}`,
+		`[DONE]`)
+	events := decodeResponsesStreamTestEvents(t, out)
+	var added, done []responsesStreamTestItem
+	var completed *responsesStreamTestEvent
+	for i := range events {
+		ev := &events[i]
+		switch ev.Type {
+		case "response.output_item.added":
+			added = append(added, ev.Item)
+		case "response.output_item.done":
+			done = append(done, ev.Item)
+		case "response.completed":
+			completed = ev
+		}
+	}
+	want := []string{"message", "reasoning", "message"}
+	if got := responsesStreamTestTypes(added); !slices.Equal(got, want) {
+		t.Fatalf("added item order = %v, want %v\n%s", got, want, out)
+	}
+	if got := responsesStreamTestTypes(done); !slices.Equal(got, want) {
+		t.Fatalf("done item order = %v, want %v\n%s", got, want, out)
+	}
+	if completed == nil {
+		t.Fatalf("stream has no response.completed:\n%s", out)
+	}
+	output := completed.Response.Output
+	if len(output) != 3 {
+		t.Fatalf("terminal output = %+v, want three items\n%s", output, out)
+	}
+	if len(output[0].Content) != 1 || output[0].Content[0].Text != "A" {
+		t.Fatalf("first message = %+v, want only A", output[0])
+	}
+	if len(output[1].Summary) != 1 || output[1].Summary[0].Text != "R" {
+		t.Fatalf("reasoning item = %+v, want R", output[1])
+	}
+	if len(output[2].Content) != 1 || output[2].Content[0].Text != "B" {
+		t.Fatalf("last message = %+v, want only B", output[2])
+	}
+	if output[0].ID == output[2].ID {
+		t.Fatalf("separate message items must have separate ids: %+v", output)
+	}
+}
+
+func TestChatToResponsesStreamMessageItemStatusMatchesTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		fr, terminal, status string
+	}{
+		{fr: "stop", terminal: "response.completed", status: "completed"},
+		{fr: "length", terminal: "response.incomplete", status: "incomplete"},
+		{fr: "content_filter", terminal: "response.incomplete", status: "incomplete"},
+	} {
+		t.Run(tc.fr, func(t *testing.T) {
+			chunk := `{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"cut off"},` +
+				`"finish_reason":"` + tc.fr + `"}]}`
+			out := emit(NewChatToResponses(), chunk, `[DONE]`)
+			events := decodeResponsesStreamTestEvents(t, out)
+			var doneStatus, terminalStatus, outputStatus string
+			for _, ev := range events {
+				if ev.Type == "response.output_item.done" && ev.Item.Type == "message" {
+					doneStatus = ev.Item.Status
+				}
+				if ev.Type == tc.terminal {
+					terminalStatus = ev.Response.Status
+					if len(ev.Response.Output) > 0 {
+						outputStatus = ev.Response.Output[0].Status
+					}
+				}
+			}
+			if doneStatus != tc.status || terminalStatus != tc.status || outputStatus != tc.status {
+				t.Fatalf("statuses = done %q, terminal %q, output %q; want %q\n%s",
+					doneStatus, terminalStatus, outputStatus, tc.status, out)
+			}
+		})
+	}
+}
+
+func TestChatToResponsesStreamOnlyLastMessageIsIncomplete(t *testing.T) {
+	out := emit(NewChatToResponses(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"A"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"R"}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"B"},`+
+			`"finish_reason":"length"}]}`,
+		`[DONE]`)
+	events := decodeResponsesStreamTestEvents(t, out)
+	var doneStatuses []string
+	terminalFound := false
+	for _, ev := range events {
+		if ev.Type == "response.output_item.done" && ev.Item.Type == "message" {
+			doneStatuses = append(doneStatuses, ev.Item.Status)
+		}
+		if ev.Type == "response.incomplete" {
+			terminalFound = true
+			var outputStatuses []string
+			for _, item := range ev.Response.Output {
+				if item.Type == "message" {
+					outputStatuses = append(outputStatuses, item.Status)
+				}
+			}
+			if !slices.Equal(outputStatuses, []string{"completed", "incomplete"}) {
+				t.Fatalf("terminal message statuses = %v, want [completed incomplete]\n%s", outputStatuses, out)
+			}
+		}
+	}
+	if !terminalFound {
+		t.Fatalf("stream has no response.incomplete:\n%s", out)
+	}
+	if !slices.Equal(doneStatuses, []string{"completed", "incomplete"}) {
+		t.Fatalf("done message statuses = %v, want [completed incomplete]\n%s", doneStatuses, out)
+	}
+}
+
+func TestChatToResponsesStreamCutBeforeToolCallMarksMessageIncomplete(t *testing.T) {
+	out := emit(NewChatToResponses(),
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"I will run it. "}}]}`,
+		`{"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"fetch","arguments":"{}"}}]},"finish_reason":"length"}]}`,
+		`[DONE]`)
+	events := decodeResponsesStreamTestEvents(t, out)
+	var doneStatus, outputStatus string
+	for _, ev := range events {
+		if ev.Type == "response.output_item.done" && ev.Item.Type == "message" {
+			doneStatus = ev.Item.Status
+		}
+		if ev.Type == "response.incomplete" {
+			for _, item := range ev.Response.Output {
+				if item.Type == "message" {
+					outputStatus = item.Status
+				}
+			}
+		}
+	}
+	if doneStatus != "incomplete" || outputStatus != "incomplete" {
+		t.Fatalf("statuses = done %q, terminal output %q; want incomplete\n%s", doneStatus, outputStatus, out)
+	}
+}
+
+type responsesStreamTestItem struct {
+	ID      string `json:"id"`
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	Summary []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"summary"`
+}
+
+type responsesStreamTestEvent struct {
+	Type        string                  `json:"type"`
+	OutputIndex int                     `json:"output_index"`
+	Item        responsesStreamTestItem `json:"item"`
+	Response    struct {
+		Status string                    `json:"status"`
+		Output []responsesStreamTestItem `json:"output"`
+	} `json:"response"`
+}
+
+func decodeResponsesStreamTestEvents(t *testing.T, out string) []responsesStreamTestEvent {
+	t.Helper()
+	var events []responsesStreamTestEvent
+	for f := range strings.SplitSeq(out, "\n\n") {
+		if !strings.HasPrefix(f, "event: ") {
+			continue
+		}
+		_, data, ok := strings.Cut(f, "\n")
+		if !ok {
+			t.Fatalf("event frame has no data line: %q", f)
+		}
+		var ev responsesStreamTestEvent
+		payload := strings.TrimSpace(strings.TrimPrefix(data, "data:"))
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			t.Fatalf("event payload is not JSON: %v\n%s", err, f)
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+func responsesStreamTestTypes(items []responsesStreamTestItem) []string {
+	types := make([]string, len(items))
+	for i, item := range items {
+		types[i] = item.Type
+	}
+	return types
+}
+
 func stringSlice(frames [][]byte) []string {
 	out := make([]string, 0, len(frames))
 	for _, f := range frames {

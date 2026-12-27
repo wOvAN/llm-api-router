@@ -27,7 +27,7 @@ import (
 // missing that piece.
 
 func NewChatToResponses() Stream {
-	return &chatToResponses{inputTok: -1, msgItem: -1, rsItem: -1}
+	return &chatToResponses{inputTok: -1}
 }
 
 type chatToResponses struct {
@@ -44,12 +44,22 @@ type chatToResponses struct {
 	inputTok, outputToks, cachedTok int
 	stop                            string // the finish reason reported so far
 
-	text      strings.Builder // the answer's prose, accumulated for the .done events
-	reasoning strings.Builder
-	msgItem   int // output_index of the message item; -1 until added
-	rsItem    int // output_index of the reasoning item
-	calls     []*respCall
-	next      int // the next output_index to allocate
+	prose            []*respProse
+	open             *respProse
+	proseInterrupted bool // a tool item arrived after the open prose item
+	calls            []*respCall
+	next             int // the next output_index to allocate
+}
+
+// respProse is one message or reasoning item. A Chat stream can change prose
+// kind and later change back, so each run needs its own item and text buffer.
+type respProse struct {
+	kind   string
+	item   int
+	id     string
+	text   strings.Builder
+	status string // terminal status, completed until closeProse sets it
+	done   bool
 }
 
 // respCall is one streamed function call, keyed by the Chat Completions
@@ -61,6 +71,7 @@ type respCall struct {
 	id   string // the client's call_id (the key of the next request's output)
 	name string
 	args strings.Builder
+	done bool
 }
 
 func (r *chatToResponses) Notes() []string { return r.notes }
@@ -285,27 +296,91 @@ func (r *chatToResponses) itemID(kind string) string {
 	return "fc_" + shortHash(r.id+":"+kind)
 }
 
-// textDelta streams one piece of the answer into the message item's output_text
-// part, adding the item and the part on the first piece.
+// newProse allocates one output item for one run of a prose kind. The first
+// item of each kind keeps the historical id; later runs get a distinct id.
+func (r *chatToResponses) newProse(kind string) *respProse {
+	item := r.next
+	r.next++
+	id := r.itemID(kind)
+	for _, p := range r.prose {
+		if p.kind == kind {
+			id = r.itemID(kind) + "_" + strconv.Itoa(item)
+			break
+		}
+	}
+	p := &respProse{kind: kind, item: item, id: id, status: "completed"}
+	r.prose = append(r.prose, p)
+	r.open = p
+	r.proseInterrupted = false
+	return p
+}
+
+// closeProse emits the part and item done events for one prose run. Items
+// closed because a later run started were complete at that point; the final
+// closeItems call can instead mark the last message incomplete.
+func (r *chatToResponses) closeProse(p *respProse, status string) [][]byte {
+	if p == nil || p.done {
+		return nil
+	}
+	if status == "" {
+		status = "completed"
+	}
+	p.status = status
+	p.done = true
+	if r.open == p {
+		r.open = nil
+	}
+	r.proseInterrupted = false
+	text := p.text.String()
+	if p.kind == "message" {
+		part := map[string]any{"type": "output_text", "text": text, "annotations": []any{}}
+		item := map[string]any{"id": p.id, "type": "message", "role": "assistant",
+			"status": status, "content": []any{part}}
+		return [][]byte{
+			r.ev("response.output_text.done", map[string]any{"item_id": p.id,
+				"output_index": p.item, "content_index": 0, "text": text,
+				"logprobs": []any{}}),
+			r.ev("response.content_part.done", map[string]any{"item_id": p.id,
+				"output_index": p.item, "content_index": 0, "part": part}),
+			r.ev("response.output_item.done", map[string]any{
+				"output_index": p.item, "item": item}),
+		}
+	}
+	summary := map[string]any{"type": "summary_text", "text": text}
+	item := map[string]any{"id": p.id, "type": "reasoning", "status": status,
+		"summary": []any{summary}}
+	return [][]byte{
+		r.ev("response.reasoning_summary_text.done", map[string]any{
+			"item_id": p.id, "output_index": p.item,
+			"summary_index": 0, "text": text}),
+		r.ev("response.output_item.done", map[string]any{
+			"output_index": p.item, "item": item}),
+	}
+}
+
+// textDelta streams one piece of the answer into a message item. A reasoning
+// run, or a tool item that arrived since the last prose delta, ends the old
+// message before a new one is opened.
 func (r *chatToResponses) textDelta(s string) [][]byte {
 	if s == "" {
 		return nil
 	}
 	var out [][]byte
-	if r.msgItem < 0 {
-		r.msgItem = r.next
-		r.next++
+	p := r.open
+	if p == nil || p.kind != "message" || r.proseInterrupted {
+		out = append(out, r.closeProse(p, "completed")...)
+		p = r.newProse("message")
 		out = append(out, r.ev("response.output_item.added", map[string]any{
-			"output_index": r.msgItem,
-			"item": map[string]any{"id": r.itemID("message"), "type": "message",
+			"output_index": p.item,
+			"item": map[string]any{"id": p.id, "type": "message",
 				"role": "assistant", "status": "in_progress", "content": []any{}}}))
 		out = append(out, r.ev("response.content_part.added", map[string]any{
-			"item_id": r.itemID("message"), "output_index": r.msgItem, "content_index": 0,
+			"item_id": p.id, "output_index": p.item, "content_index": 0,
 			"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}))
 	}
-	r.text.WriteString(s)
+	p.text.WriteString(s)
 	return append(out, r.ev("response.output_text.delta", map[string]any{
-		"item_id": r.itemID("message"), "output_index": r.msgItem, "content_index": 0,
+		"item_id": p.id, "output_index": p.item, "content_index": 0,
 		"delta": s, "logprobs": []any{}}))
 }
 
@@ -314,17 +389,18 @@ func (r *chatToResponses) reasoningDelta(s string) [][]byte {
 		return nil
 	}
 	var out [][]byte
-	if r.rsItem < 0 {
-		r.rsItem = r.next
-		r.next++
+	p := r.open
+	if p == nil || p.kind != "reasoning" || r.proseInterrupted {
+		out = append(out, r.closeProse(p, "completed")...)
+		p = r.newProse("reasoning")
 		out = append(out, r.ev("response.output_item.added", map[string]any{
-			"output_index": r.rsItem,
-			"item": map[string]any{"id": r.itemID("reasoning"), "type": "reasoning",
+			"output_index": p.item,
+			"item": map[string]any{"id": p.id, "type": "reasoning",
 				"summary": []any{}, "status": "in_progress"}}))
 	}
-	r.reasoning.WriteString(s)
+	p.text.WriteString(s)
 	return append(out, r.ev("response.reasoning_summary_text.delta", map[string]any{
-		"item_id": r.itemID("reasoning"), "output_index": r.rsItem,
+		"item_id": p.id, "output_index": p.item,
 		"summary_index": 0, "delta": s}))
 }
 
@@ -342,7 +418,7 @@ func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 			// continuation. Replace the stale entry in place - keeping it
 			// would make the next id-less delta match it first and merge
 			// the new call's arguments into the old one.
-			out = append(out, r.closeCall(i)...)
+			out = append(out, r.closeCall(c)...)
 			replaced = i
 			break
 		}
@@ -353,6 +429,9 @@ func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 		return append(out, r.ev("response.function_call_arguments.delta", map[string]any{
 			"item_id": r.callItemID(c.id), "output_index": c.item,
 			"call_id": c.id, "delta": tc.Function.Arguments}))
+	}
+	if r.open != nil {
+		r.proseInterrupted = true
 	}
 	item := r.next
 	r.next++
@@ -384,8 +463,11 @@ func (r *chatToResponses) call(tc deltaToolCall) [][]byte {
 // its accumulator on it.
 func (r *chatToResponses) callItemID(id string) string { return "fc_" + shortHash(r.id+":"+id) }
 
-func (r *chatToResponses) closeCall(i int) [][]byte {
-	c := r.calls[i]
+func (r *chatToResponses) closeCall(c *respCall) [][]byte {
+	if c == nil || c.done {
+		return nil
+	}
+	c.done = true
 	out := [][]byte{r.ev("response.function_call_arguments.done", map[string]any{
 		"item_id": r.callItemID(c.id), "output_index": c.item,
 		"call_id": c.id, "arguments": c.args.String()})}
@@ -395,39 +477,42 @@ func (r *chatToResponses) closeCall(i int) [][]byte {
 			"call_id": c.id, "name": c.name, "arguments": c.args.String(), "status": "completed"}}))
 }
 
-// closeItems closes every open item: the prose parts first (a Responses client
-// reads the parts inside the item, so the part events precede the item's done).
+// closeItems closes every open item in output_index order. A prose item that
+// was already closed by a later run stays completed; only the message that is
+// still open when an incomplete response ends is marked incomplete.
 func (r *chatToResponses) closeItems() [][]byte {
+	type pendingItem struct {
+		index int
+		prose *respProse
+		call  *respCall
+	}
+	var pending []pendingItem
+	for _, p := range r.prose {
+		if !p.done {
+			pending = append(pending, pendingItem{index: p.item, prose: p})
+		}
+	}
+	for _, c := range r.calls {
+		if !c.done {
+			pending = append(pending, pendingItem{index: c.item, call: c})
+		}
+	}
+	slices.SortFunc(pending, func(a, b pendingItem) int { return a.index - b.index })
+	status, _ := responsesStatus(r.stop)
 	var out [][]byte
-	if r.msgItem >= 0 {
-		out = append(out,
-			r.ev("response.output_text.done", map[string]any{"item_id": r.itemID("message"),
-				"output_index": r.msgItem, "content_index": 0, "text": r.text.String(),
-				"logprobs": []any{}}),
-			r.ev("response.content_part.done", map[string]any{"item_id": r.itemID("message"),
-				"output_index": r.msgItem, "content_index": 0,
-				"part": map[string]any{"type": "output_text", "text": r.text.String(),
-					"annotations": []any{}}}),
-			r.ev("response.output_item.done", map[string]any{"output_index": r.msgItem,
-				"item": map[string]any{"id": r.itemID("message"), "type": "message",
-					"role": "assistant", "status": "completed",
-					"content": []any{map[string]any{"type": "output_text",
-						"text": r.text.String(), "annotations": []any{}}}}}))
+	for _, item := range pending {
+		if item.prose != nil {
+			itemStatus := "completed"
+			if item.prose == r.open && item.prose.kind == "message" && status == "incomplete" {
+				itemStatus = "incomplete"
+			}
+			out = append(out, r.closeProse(item.prose, itemStatus)...)
+		} else {
+			out = append(out, r.closeCall(item.call)...)
+		}
 	}
-	if r.rsItem >= 0 {
-		out = append(out,
-			r.ev("response.reasoning_summary_text.done", map[string]any{
-				"item_id": r.itemID("reasoning"), "output_index": r.rsItem,
-				"summary_index": 0, "text": r.reasoning.String()}),
-			r.ev("response.output_item.done", map[string]any{"output_index": r.rsItem,
-				"item": map[string]any{"id": r.itemID("reasoning"), "type": "reasoning",
-					"status": "completed",
-					"summary": []any{map[string]any{"type": "summary_text",
-						"text": r.reasoning.String()}}}}))
-	}
-	for i := range r.calls {
-		out = append(out, r.closeCall(i)...)
-	}
+	r.open = nil
+	r.proseInterrupted = false
 	return out
 }
 
@@ -482,22 +567,27 @@ func (r *chatToResponses) terminal() []byte {
 // items is the response's `output`: the same items the item events streamed, in
 // output_index order, so an SDK that joined mid-stream still reads the whole answer.
 func (r *chatToResponses) items() []any {
-	byIndex := make(map[int]any, 3)
-	if r.rsItem >= 0 {
-		byIndex[r.rsItem] = map[string]any{"id": r.itemID("reasoning"), "type": "reasoning",
-			"status": "completed",
-			"summary": []any{map[string]any{"type": "summary_text",
-				"text": r.reasoning.String()}}}
-	}
-	if r.msgItem >= 0 {
-		byIndex[r.msgItem] = map[string]any{
-			"id": r.itemID("message"), "type": "message",
-			"role": "assistant", "status": "completed",
-			"content": []any{
-				map[string]any{
-					"type": "output_text", "text": r.text.String(), "annotations": []any{},
+	byIndex := make(map[int]any, len(r.prose)+len(r.calls))
+	for _, p := range r.prose {
+		status := p.status
+		if status == "" {
+			status = "completed"
+		}
+		if p.kind == "reasoning" {
+			byIndex[p.item] = map[string]any{"id": p.id, "type": "reasoning",
+				"status": status,
+				"summary": []any{map[string]any{"type": "summary_text",
+					"text": p.text.String()}}}
+		} else {
+			byIndex[p.item] = map[string]any{
+				"id": p.id, "type": "message",
+				"role": "assistant", "status": status,
+				"content": []any{
+					map[string]any{
+						"type": "output_text", "text": p.text.String(), "annotations": []any{},
+					},
 				},
-			},
+			}
 		}
 	}
 	for _, c := range r.calls {
